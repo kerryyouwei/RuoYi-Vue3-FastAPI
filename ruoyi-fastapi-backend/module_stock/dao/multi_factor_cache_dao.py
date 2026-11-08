@@ -1,4 +1,4 @@
-from datetime import date, timedelta
+from datetime import date
 
 from sqlalchemy import delete, func, select
 from sqlalchemy.ext.asyncio import AsyncSession
@@ -8,11 +8,12 @@ from module_stock.entity.do.multi_factor_do import (
     MultiFactorIndustryCache,
     MultiFactorKlineCache,
 )
-from utils.log_util import logger
 
 
 class MultiFactorCacheDao:
     """多因子本地数据缓存DAO。"""
+
+    _KLINE_UPDATE_FIELDS = ('open', 'high', 'low', 'close', 'pe_ttm', 'pb_mrq', 'turn', 'volume', 'amount')
 
     # ============ K线缓存 ============
 
@@ -38,18 +39,49 @@ class MultiFactorCacheDao:
 
     @staticmethod
     async def upsert_kline(db: AsyncSession, records: list[MultiFactorKlineCache]) -> int:
-        """批量写入K线缓存（冲突时更新）。"""
+        """批量写入K线缓存（同(code, trade_date)已存在时更新非空字段，支持open回补）。"""
         if not records:
             return 0
+        # 按(code, trade_date)去重，保留最后一条
+        dedup: dict[tuple[str, date], MultiFactorKlineCache] = {}
+        for rec in records:
+            dedup[(rec.code, rec.trade_date)] = rec
+        unique_records = list(dedup.values())
+
         try:
-            db.add_all(records)
+            codes = list({rec.code for rec in unique_records})
+            trade_dates = list({rec.trade_date for rec in unique_records})
+            existing_rows = await db.execute(
+                select(MultiFactorKlineCache).where(
+                    MultiFactorKlineCache.code.in_(codes),
+                    MultiFactorKlineCache.trade_date.in_(trade_dates),
+                )
+            )
+            existing_map = {
+                (row.code, row.trade_date): row for row in existing_rows.scalars().all()
+            }
+            written = 0
+            new_records: list[MultiFactorKlineCache] = []
+            for rec in unique_records:
+                row = existing_map.get((rec.code, rec.trade_date))
+                if row is None:
+                    new_records.append(rec)
+                    written += 1
+                else:
+                    for field in MultiFactorCacheDao._KLINE_UPDATE_FIELDS:
+                        value = getattr(rec, field)
+                        if value is not None:
+                            setattr(row, field, value)
+                    written += 1
+            if new_records:
+                db.add_all(new_records)
             await db.flush()
-            return len(records)
+            return written
         except Exception:
             await db.rollback()
-            # 逐条写入，跳过冲突
+            # 兜底：逐条写入，跳过冲突
             written = 0
-            for rec in records:
+            for rec in unique_records:
                 try:
                     db.add(rec)
                     await db.flush()

@@ -106,7 +106,8 @@ async def test_search_wraps_selector_result(monkeypatch: pytest.MonkeyPatch) -> 
 
     assert result.query_text == '昨日涨跌幅大于等于1%'
     assert result.code_count == TOTAL_COUNT
-    assert result.has_more is True
+    # 总数25、第2页覆盖21-40条，已无更多
+    assert result.has_more is False
     assert result.rows[0].code == '600000'
     assert result.rows[0].market == 'SH'
 
