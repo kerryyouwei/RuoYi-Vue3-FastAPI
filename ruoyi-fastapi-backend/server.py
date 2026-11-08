@@ -16,6 +16,7 @@ from middlewares.handle import handle_middleware
 from module_admin.service.log_service import LogAggregatorService
 from module_stock.service.multi_factor_service import MultiFactorService
 from module_stock.service.stock_strategy_service import StockStrategyService
+from module_stock.service.strategy_screen_service import StrategyScreenService
 from plugins.core.runtime.application import get_plugin_application_runtime
 from sub_applications.handle import handle_sub_applications
 from utils.common_util import worship
@@ -56,15 +57,18 @@ async def _stop_background_tasks(app: FastAPI) -> None:
             await MultiFactorService.cancel_background_calculation()
         finally:
             try:
-                redis = getattr(app.state, 'redis', None)
-                if redis is not None:
-                    try:
-                        # Scheduler负责停止续期并释放Application租约，必须先于Redis连接池关闭。
-                        await SchedulerManager.close_system_scheduler()
-                    finally:
-                        await RedisUtil.close_redis_pool(app)
+                await StrategyScreenService.cancel_background_calculation()
             finally:
-                await DataSourceRegistry.dispose_all()
+                try:
+                    redis = getattr(app.state, 'redis', None)
+                    if redis is not None:
+                        try:
+                            # Scheduler负责停止续期并释放Application租约，必须先于Redis连接池关闭。
+                            await SchedulerManager.close_system_scheduler()
+                        finally:
+                            await RedisUtil.close_redis_pool(app)
+                finally:
+                    await DataSourceRegistry.dispose_all()
 
 
 async def _initialize_application_runtime(app: FastAPI, application_leader: bool) -> None:

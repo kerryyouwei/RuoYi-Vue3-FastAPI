@@ -66,6 +66,9 @@ class MultiFactorKlineCache(Base):
     code = Column(String(12), nullable=False, comment='Baostock代码')
     pure_code = Column(String(6), nullable=False, index=True, comment='6位代码')
     trade_date = Column(Date, nullable=False, comment='交易日期')
+    open = Column(Numeric(12, 4), nullable=True, comment='开盘价')
+    high = Column(Numeric(12, 4), nullable=True, comment='最高价')
+    low = Column(Numeric(12, 4), nullable=True, comment='最低价')
     close = Column(Numeric(12, 4), nullable=True)
     pe_ttm = Column(Numeric(12, 4), nullable=True)
     pb_mrq = Column(Numeric(12, 4), nullable=True)
@@ -110,3 +113,4 @@ class MultiFactorIndustryCache(Base):
     industry_name = Column(String(50), nullable=False)
     industry_type = Column(String(20), nullable=True)
     update_date = Column(Date, nullable=False)
+

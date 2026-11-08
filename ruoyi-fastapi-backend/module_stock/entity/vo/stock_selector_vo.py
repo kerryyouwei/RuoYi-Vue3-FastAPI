@@ -34,6 +34,7 @@ class SelectorSearchQueryModel(SelectorBaseModel):
 
     @model_validator(mode='after')
     def validate_query(self) -> 'SelectorSearchQueryModel':
+        # macd_golden_cross是布尔默认False，is not None恒为True会让"至少一个条件"校验失效
         has_condition = any(
             value is not None
             for value in (
@@ -45,9 +46,8 @@ class SelectorSearchQueryModel(SelectorBaseModel):
                 self.amount_min,
                 self.turnover_rate_min,
                 self.turnover_rate_max,
-                self.macd_golden_cross,
             )
-        )
+        ) or bool(self.macd_golden_cross)
         if not has_condition:
             raise ValueError('请至少填写一个选股条件')
         for lower, upper, message in (

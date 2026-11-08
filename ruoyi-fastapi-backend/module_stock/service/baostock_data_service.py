@@ -9,13 +9,14 @@
 
 import asyncio
 import math
+import socket
 import time
 from datetime import date, datetime, timedelta
 from decimal import Decimal, InvalidOperation, ROUND_HALF_UP
-from typing import Any
+from typing import Any, Awaitable, Callable
 
 import pandas as pd
-from sqlalchemy import func, select
+from sqlalchemy import func, or_, select, text
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from module_stock.dao.multi_factor_cache_dao import MultiFactorCacheDao
@@ -35,6 +36,12 @@ _INDUSTRY_CACHE_TTL_DAYS = 7
 _KLINE_MIN_DAYS = 120
 # Baostock逐只请求间隔，避免触发限流；网络请求本身才是主要耗时
 _KLINE_FETCH_SLEEP_SECONDS = 0.02
+# Baostock调用超时(秒)：baostock内部socket无超时，网络不通时会永久挂起
+_BS_LOGIN_TIMEOUT_SECONDS = 30
+_BS_PROBE_TIMEOUT_SECONDS = 60
+_BS_CALL_TIMEOUT_SECONDS = 120
+# 增量拉取连续超时上限：达到即判定网络不可用并终止本批次
+_BS_MAX_CONSECUTIVE_TIMEOUTS = 10
 
 
 async def _ensure_login() -> None:
@@ -43,6 +50,8 @@ async def _ensure_login() -> None:
         if _LOGGED_IN:
             return
         import baostock as bs
+        # baostock内部使用无超时的原生socket，必须设置全局默认超时防止永久挂起
+        socket.setdefaulttimeout(_BS_LOGIN_TIMEOUT_SECONDS)
         result = await asyncio.to_thread(bs.login)
         if result.error_code != '0':
             raise RuntimeError(f'Baostock登录失败: {result.error_msg}')
@@ -95,7 +104,7 @@ class BaostockDataService:
     # ============ 股票列表（内存缓存即可，无需DB持久化） ============
 
     @classmethod
-    async def fetch_stock_list(cls) -> pd.DataFrame:
+    async def fetch_stock_list(cls, db: AsyncSession | None = None) -> pd.DataFrame:
         now = time.time()
         if cls._stock_list_cache is not None and now - cls._cache_time < cls._CACHE_TTL:
             return cls._stock_list_cache.copy()
@@ -111,7 +120,21 @@ class BaostockDataService:
                     return tmp
             return pd.DataFrame()
 
-        df = await asyncio.to_thread(_query)
+        error: Exception | None = None
+        try:
+            df = await asyncio.wait_for(asyncio.to_thread(_query), timeout=_BS_CALL_TIMEOUT_SECONDS)
+        except asyncio.TimeoutError:
+            error = RuntimeError(
+                f'Baostock获取股票列表超时({_BS_CALL_TIMEOUT_SECONDS}s)，请检查网络连通性'
+            )
+        if (error is not None or df.empty) and db is not None:
+            # 降级：Baostock列表接口不稳定(尤其大响应查询)时，使用本地K线缓存中的股票清单
+            logger.warning(
+                f'Baostock获取股票列表失败，降级使用本地K线缓存股票清单: {error or "列表为空"}'
+            )
+            df = await cls._stock_list_from_db_cache(db)
+        if error is not None and df.empty:
+            raise error
         if df.empty:
             raise RuntimeError('Baostock股票列表为空')
 
@@ -130,15 +153,44 @@ class BaostockDataService:
         logger.info(f'Baostock股票列表获取成功，共{len(df)}只A股')
         return df.copy()
 
+    @staticmethod
+    async def _stock_list_from_db_cache(db: AsyncSession) -> pd.DataFrame:
+        """降级方案：从本地K线缓存构建股票清单，名称来自历史选股结果。"""
+        code_rows = await db.execute(
+            select(
+                MultiFactorKlineCache.pure_code,
+                func.max(MultiFactorKlineCache.code).label('bs_code'),
+            ).group_by(MultiFactorKlineCache.pure_code)
+        )
+        name_rows = await db.execute(
+            text(
+                'select code, max(name) as name from strategy_screen_result '
+                'where name is not null group by code'
+            )
+        )
+        name_map = {row.code: row.name for row in name_rows}
+        data = []
+        for pure_code, bs_code in code_rows:
+            data.append({
+                'code': bs_code or pure_code,
+                'pure_code': pure_code,
+                'code_name': name_map.get(pure_code),
+            })
+        return pd.DataFrame(data, columns=['code', 'pure_code', 'code_name'])
+
     # ============ K线数据（带DB增量缓存） ============
 
     @classmethod
     async def fetch_kline_cached(
-        cls, db: AsyncSession, codes: list[str], days: int = _KLINE_MIN_DAYS
+        cls,
+        db: AsyncSession,
+        codes: list[str],
+        days: int = _KLINE_MIN_DAYS,
+        progress_callback: Callable[[int, int], Awaitable[None]] | None = None,
     ) -> pd.DataFrame:
         """获取K线数据，优先从DB缓存读取，不足部分从Baostock增量拉取并写入DB。
 
-        返回 DataFrame 列: code, pure_code, date, close, peTTM, pbMRQ, turn, volume, amount
+        返回 DataFrame 列: code, pure_code, date, open, high, low, close, peTTM, pbMRQ, turn, volume, amount
         """
         start_date = (datetime.now() - timedelta(days=days)).date()
         all_records: list[MultiFactorKlineCache] = []
@@ -156,15 +208,60 @@ class BaostockDataService:
         cache_map: dict[str, date] = {row.code: row.last_date for row in cached_rows}
 
         # 2. 决定哪些需要增量拉取
+        # 记录每只股票缓存最早日期：请求的历史窗口早于缓存最早日期时需要整段回补
+        min_rows = await db.execute(
+            select(
+                MultiFactorKlineCache.code,
+                func.min(MultiFactorKlineCache.trade_date).label('min_date'),
+            )
+            .where(MultiFactorKlineCache.pure_code.in_([c.split('.')[1] for c in codes]))
+            .group_by(MultiFactorKlineCache.code)
+        )
+        min_map: dict[str, date] = {row.code: row.min_date for row in min_rows}
+        backfill_count = 0
         for bs_code in codes:
             last_cached = cache_map.get(bs_code)
+            earliest = min_map.get(bs_code)
             if last_cached and last_cached >= date.fromisoformat(_last_trading_day()):
-                # 缓存已是最新，直接用
+                # 缓存已是最新；若请求的历史窗口早于缓存最早日期则回补
+                if earliest and earliest > start_date:
+                    codes_need_fetch.append((bs_code, start_date.isoformat()))
+                    backfill_count += 1
                 continue
             from_date = last_cached + timedelta(days=1) if last_cached else start_date
+            if last_cached and earliest and earliest > start_date:
+                from_date = start_date  # 历史窗口回补
+                backfill_count += 1
             from_str = from_date.strftime('%Y-%m-%d')
             if from_str <= _last_trading_day():
                 codes_need_fetch.append((bs_code, from_str))
+        if backfill_count:
+            logger.info(f'K线历史窗口回补: {backfill_count} 只股票需从{start_date}回补')
+
+        # 2.5 open/high/low字段回补：历史缓存任一缺失时，从最早缺失日期重新拉取(策略选股需要开盘价与最高/最低价)
+        pending_codes = {code for code, _ in codes_need_fetch}
+        price_missing_rows = await db.execute(
+            select(
+                MultiFactorKlineCache.code,
+                func.min(MultiFactorKlineCache.trade_date).label('min_date'),
+            )
+            .where(
+                MultiFactorKlineCache.pure_code.in_([c.split('.')[1] for c in codes]),
+                or_(MultiFactorKlineCache.open.is_(None), MultiFactorKlineCache.high.is_(None), MultiFactorKlineCache.low.is_(None)),
+            )
+            .group_by(MultiFactorKlineCache.code)
+        )
+        price_missing_count = 0
+        for row in price_missing_rows:
+            price_missing_count += 1
+            if row.code in pending_codes:
+                continue
+            from_date = max(row.min_date, start_date)
+            from_str = from_date.strftime('%Y-%m-%d')
+            if from_str <= _last_trading_day():
+                codes_need_fetch.append((row.code, from_str))
+        if price_missing_count > 0:
+            logger.info(f'open/high/low字段回补: {price_missing_count} 只股票待重新拉取')
 
         # 3. 从DB读取已有缓存
         pure_codes = [c.split('.')[1] for c in codes]
@@ -184,7 +281,7 @@ class BaostockDataService:
                 )
             else:
                 logger.info(f'K线需要增量拉取: {len(codes_need_fetch)} 只股票')
-                new_records = await cls._fetch_kline_incremental(db, codes_need_fetch, days)
+                new_records = await cls._fetch_kline_incremental(db, codes_need_fetch, days, progress_callback=progress_callback)
             all_records.extend(new_records)
             # 写入DB
             if new_records:
@@ -222,7 +319,9 @@ class BaostockDataService:
             return _bs_query_to_df(rs)
 
         try:
-            df = await asyncio.to_thread(_query_probe, probe_code)
+            df = await asyncio.wait_for(
+                asyncio.to_thread(_query_probe, probe_code), timeout=_BS_PROBE_TIMEOUT_SECONDS
+            )
             has_data = not df.empty and any(
                 str(value)[:10] == target_day
                 for value in df.get('date', pd.Series(dtype=str))
@@ -238,7 +337,11 @@ class BaostockDataService:
 
     @classmethod
     async def _fetch_kline_incremental(
-        cls, db: AsyncSession, codes_with_dates: list[tuple[str, str]], days: int
+        cls,
+        db: AsyncSession,
+        codes_with_dates: list[tuple[str, str]],
+        days: int,
+        progress_callback: Callable[[int, int], Awaitable[None]] | None = None,
     ) -> list[MultiFactorKlineCache]:
         """从Baostock增量拉取K线数据，并分批落库，避免长任务中断后全部丢失。"""
         await _ensure_login()
@@ -248,11 +351,12 @@ class BaostockDataService:
         all_records: list[MultiFactorKlineCache] = []
         pending_records: list[MultiFactorKlineCache] = []
         processed_since_commit = 0
+        consecutive_timeouts = 0
 
         def _query_one(code: str, from_date: str) -> pd.DataFrame:
             rs = bs.query_history_k_data_plus(
                 code,
-                'date,code,close,peTTM,pbMRQ,turn,volume,amount',
+                'date,code,open,high,low,close,peTTM,pbMRQ,turn,volume,amount',
                 start_date=from_date,
                 end_date=end_date,
                 frequency='d',
@@ -263,7 +367,10 @@ class BaostockDataService:
         for i, (bs_code, from_date) in enumerate(codes_with_dates):
             code_records: list[MultiFactorKlineCache] = []
             try:
-                df = await asyncio.to_thread(_query_one, bs_code, from_date)
+                df = await asyncio.wait_for(
+                    asyncio.to_thread(_query_one, bs_code, from_date), timeout=_BS_CALL_TIMEOUT_SECONDS
+                )
+                consecutive_timeouts = 0
                 for _, row in df.iterrows():
                     if not row.get('date'):
                         continue
@@ -271,6 +378,9 @@ class BaostockDataService:
                         code=bs_code,
                         pure_code=bs_code.split('.')[1],
                         trade_date=date.fromisoformat(str(row['date'])[:10]),
+                        open=_to_decimal(row.get('open')),
+                        high=_to_decimal(row.get('high')),
+                        low=_to_decimal(row.get('low')),
                         close=_to_decimal(row.get('close')),
                         pe_ttm=_to_decimal(row.get('peTTM')),
                         pb_mrq=_to_decimal(row.get('pbMRQ')),
@@ -278,6 +388,13 @@ class BaostockDataService:
                         volume=_to_decimal(row.get('volume')),
                         amount=_to_decimal(row.get('amount')),
                     ))
+            except asyncio.TimeoutError:
+                consecutive_timeouts += 1
+                logger.warning(f'K线增量拉取超时 code={bs_code}: 连续{consecutive_timeouts}次')
+                if consecutive_timeouts >= _BS_MAX_CONSECUTIVE_TIMEOUTS:
+                    raise RuntimeError(
+                        f'Baostock连续{consecutive_timeouts}次请求超时，疑似网络不可用，本批次终止'
+                    ) from None
             except Exception as exc:
                 logger.warning(f'K线增量拉取失败 code={bs_code}: {exc}')
 
@@ -293,6 +410,10 @@ class BaostockDataService:
                     pending_records = []
                 processed_since_commit = 0
 
+            done = i + 1
+            total = len(codes_with_dates)
+            if progress_callback is not None and (done == total or done % 25 == 0):
+                await progress_callback(done, total)
             if i % 50 == 0 and i > 0:
                 logger.info(f'K线增量拉取进度: {i}/{len(codes_with_dates)}')
             await asyncio.sleep(_KLINE_FETCH_SLEEP_SECONDS)
@@ -303,13 +424,16 @@ class BaostockDataService:
     def _kline_records_to_df(records: list[MultiFactorKlineCache]) -> pd.DataFrame:
         """将缓存记录转为计算用的 DataFrame。"""
         if not records:
-            return pd.DataFrame(columns=['code', 'pure_code', 'date', 'close', 'peTTM', 'pbMRQ', 'turn', 'volume', 'amount'])
+            return pd.DataFrame(columns=['code', 'pure_code', 'date', 'open', 'high', 'low', 'close', 'peTTM', 'pbMRQ', 'turn', 'volume', 'amount'])
         data = []
         for r in records:
             data.append({
                 'code': r.code,
                 'pure_code': r.pure_code,
                 'date': str(r.trade_date),
+                'open': float(r.open) if r.open is not None else None,
+                'high': float(r.high) if r.high is not None else None,
+                'low': float(r.low) if r.low is not None else None,
                 'close': float(r.close) if r.close is not None else None,
                 'peTTM': float(r.pe_ttm) if r.pe_ttm is not None else None,
                 'pbMRQ': float(r.pb_mrq) if r.pb_mrq is not None else None,
@@ -557,7 +681,7 @@ class BaostockDataService:
 
         def _query_one(code: str) -> pd.DataFrame:
             rs = bs.query_history_k_data_plus(
-                code, 'date,code,close,peTTM,pbMRQ,turn,volume,amount',
+                code, 'date,code,open,high,low,close,peTTM,pbMRQ,turn,volume,amount',
                 start_date=start_date.strftime('%Y-%m-%d'), end_date=end_date, frequency='d', adjustflag='2',
             )
             return _bs_query_to_df(rs)
@@ -625,3 +749,6 @@ def _to_date(value) -> date | None:
         return date.fromisoformat(str(value).strip()[:10])
     except (ValueError, TypeError):
         return None
+
+
+
