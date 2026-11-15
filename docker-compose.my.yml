@@ -7,7 +7,7 @@ services:
     image: ruoyi-frontend:latest
     container_name: ruoyi-frontend
     environment:
-      TZ: UTC
+      TZ: Asia/Shanghai
     ports:
       - "12580:80"
     volumes:
@@ -25,7 +25,7 @@ services:
     image: ruoyi-backend-my:latest
     container_name: ruoyi-backend-my
     environment:
-      TZ: UTC
+      TZ: Asia/Shanghai
     ports:
       - "19099:9099"
     depends_on:
@@ -41,7 +41,7 @@ services:
     image: mysql:8.0
     container_name: ruoyi-mysql
     environment:
-      TZ: UTC
+      TZ: Asia/Shanghai
       MYSQL_ROOT_PASSWORD: root
       MYSQL_DATABASE: ruoyi-fastapi
     ports:
@@ -62,7 +62,7 @@ services:
     image: redis:latest
     container_name: ruoyi-redis
     environment:
-      TZ: UTC
+      TZ: Asia/Shanghai
     ports:
       - "16379:6379"
     networks:

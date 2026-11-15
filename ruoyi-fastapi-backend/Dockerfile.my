@@ -1,5 +1,5 @@
 FROM python:3.10
-ENV TZ=UTC
+ENV TZ=Asia/Shanghai
 WORKDIR /app
 
 # 复制源代码

@@ -6,8 +6,8 @@ import re
 import sys
 import traceback
 from collections.abc import Mapping, Sequence
-from datetime import timezone
 from typing import Any
+from zoneinfo import ZoneInfo
 
 from loguru import logger as _logger
 from loguru._logger import Logger
@@ -15,6 +15,9 @@ from loguru._logger import Logger
 from config.env import AppConfig, LogConfig
 from middlewares.trace_middleware import TraceCtx
 from utils.server_util import WorkerIdUtil
+
+
+_LOG_TIMEZONE = ZoneInfo(AppConfig.app_timezone)
 
 
 def _split_field_tokens(field_name: str) -> tuple[str, ...]:
@@ -521,7 +524,7 @@ class LoggerInitializer:
             'function': record['function'],
             'line': record['line'],
             'exception': exception,
-            'extra': {key: value for key, value in record['extra'].items() if key != 'json_payload'},
+            'extra': {key: value for key, value in record['extra'].items() if key not in {'json_payload', 'formatted_time'}},
         }
 
     def _json_log_formatter(self, record: dict) -> str:
@@ -543,7 +546,7 @@ class LoggerInitializer:
         """
         record['extra']['sanitized_exception'] = self._build_plain_exception_suffix(record)
         return (
-            '<green>{time:YYYY-MM-DDTHH:mm:ss.SSS}Z</green> | '
+            '<green>{extra[formatted_time]}</green> | '
             '<cyan>{extra[trace_id]}</cyan> | '
             '<magenta>{extra[span_id]}</magenta> | '
             '<yellow>{extra[request_id]}</yellow> | '
@@ -561,7 +564,8 @@ class LoggerInitializer:
         :return: 脱敏后的日志记录字典
         """
         record['message'] = LogSanitizer.sanitize_text(record['message'])
-        record['time'] = record['time'].astimezone(timezone.utc)
+        record['time'] = record['time'].astimezone(_LOG_TIMEZONE)
+        record['extra']['formatted_time'] = record['time'].isoformat(timespec='milliseconds')
         return record
 
     def _info_file_filter(self, record: dict) -> bool:

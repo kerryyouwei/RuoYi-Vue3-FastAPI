@@ -27,6 +27,5 @@ textual==8.2.8
 tzdata==2026.3
 user-agents==2.2.0
 .
-QUANTAXIS
 pymongo>=4.6
 requests>=2.31
