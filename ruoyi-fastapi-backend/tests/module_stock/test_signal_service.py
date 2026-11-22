@@ -85,7 +85,7 @@ def test_compute_signal_with_synthetic_data(monkeypatch: pytest.MonkeyPatch) -> 
     fake_strategy.signal = '买入'
     fake_strategy.signal_reason = 'test reason'
 
-    def fake_run(self: Any) -> list[Any]:
+    def fake_run(*args: Any, **kwargs: Any) -> list[Any]:
         return [fake_strategy]
 
     with patch('backtrader.Cerebro') as MockCerebro:

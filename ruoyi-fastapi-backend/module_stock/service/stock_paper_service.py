@@ -74,10 +74,48 @@ def _to_float(value: Any) -> float | None:
     return number if math.isfinite(number) else None
 
 
+PORTFOLIO_BENCHMARK_CODE = '000300'
+
+
+def _safe_int(value: Any) -> int | None:
+    try:
+        number = int(value)
+    except (TypeError, ValueError):
+        return None
+    return number if number > 0 else None
+
+
 class StockPaperService:
     """模拟盘账户、标的池、持仓、信号、撮合与净值快照。"""
 
     _TENCENT_FIELD_MIN = 6
+
+    # ---------------------------------------------------------------- 策略模式
+    @staticmethod
+    def _is_portfolio_strategy(strategy_name: str | None) -> bool:
+        """判断策略是否为组合策略。"""
+        if not strategy_name:
+            return False
+        try:
+            metadata = StockStrategyService._metadata(StockStrategyService._file(strategy_name))
+            return bool(metadata.get('is_portfolio'))
+        except Exception as exc:
+            logger.bind(strategy_name=strategy_name).warning(f'读取策略元数据失败：{exc}')
+            return False
+
+    @staticmethod
+    def _portfolio_top_n(strategy_name: str | None) -> int | None:
+        """读取组合策略默认目标持仓数量。"""
+        if not strategy_name:
+            return None
+        try:
+            from youw_test.strategies import load_strategy  # noqa: PLC0415
+
+            strategy_cls = load_strategy(strategy_name)
+            return _safe_int(getattr(strategy_cls.params, 'top_n', None))
+        except Exception as exc:
+            logger.bind(strategy_name=strategy_name).warning(f'读取组合策略目标持仓数失败：{exc}')
+            return None
 
     # ---------------------------------------------------------------- 行情取价
     @staticmethod
@@ -775,6 +813,16 @@ class StockPaperService:
         universe_names = {item.code: item.name for item in universe}
         signal_notifications: list[FeishuSignal] = []
         position_by_code = {p.code: p for p in await StockPaperDao.list_positions(db, account.id)}
+        if cls._is_portfolio_strategy(account.strategy_name):
+            return await cls._run_portfolio_eod_signal_for_account(
+                db,
+                account,
+                universe,
+                universe_names,
+                position_by_code,
+                today,
+                execute_date,
+            )
         for item in universe:
             close = await asyncio.to_thread(cls._fetch_close, item.code, today)
             position = position_by_code.get(item.code)
@@ -821,6 +869,99 @@ class StockPaperService:
             today=today, execute_date=execute_date, count=len(universe), account_name=account.account_name
         ).info('模拟盘收盘信号计算完成')
         return signal_notifications
+    @classmethod
+    async def _run_portfolio_eod_signal_for_account(
+        cls,
+        db: AsyncSession,
+        account: StockPaperAccount,
+        universe: list[StockPaperUniverse],
+        universe_names: dict[str, str | None],
+        position_by_code: dict[str, StockPaperPosition],
+        today: str,
+        execute_date: str,
+    ) -> list[FeishuSignal]:
+        """组合策略账户：一次重放目标池，再按实际持仓差异生成信号。"""
+        close_by_code: dict[str, float] = {}
+        for item in universe:
+            close = await asyncio.to_thread(cls._fetch_close, item.code, today)
+            if close is None or close <= 0:
+                logger.bind(code=item.code, today=today).warning('未获取到收盘价，跳过该标的组合信号')
+                continue
+            close_by_code[item.code] = float(close)
+            position = position_by_code.get(item.code)
+            if position is not None:
+                await StockPaperDao.update_position(db, position.id, last_price=close)
+
+        benchmark_close = await asyncio.to_thread(cls._fetch_close, PORTFOLIO_BENCHMARK_CODE, today)
+        result = await asyncio.to_thread(
+            StockSignalService.compute_portfolio_signal,
+            account.strategy_name,
+            [item.code for item in universe],
+            {},
+            today,
+            close_by_code,
+            PORTFOLIO_BENCHMARK_CODE,
+            benchmark_close,
+            float(account.initial_cash),
+        )
+        target_codes = set(result['target_codes'])
+        held_codes = {
+            code
+            for code, position in position_by_code.items()
+            if position.quantity and position.quantity > 0
+        }
+
+        signal_notifications: list[FeishuSignal] = []
+        for item in universe:
+            close = close_by_code.get(item.code)
+            if close is None or close <= 0:
+                continue
+            if item.code in held_codes and item.code not in target_codes:
+                signal = '卖出'
+                default_reason = '组合策略目标卖出'
+            elif item.code not in held_codes and item.code in target_codes:
+                signal = '买入'
+                default_reason = '组合策略目标买入'
+            else:
+                signal = '持有'
+                default_reason = '组合策略持仓保留' if item.code in held_codes else '组合策略空仓观察'
+            reason = result['reasons'].get(item.code) if signal in ('买入', '卖出') else default_reason
+            paper_signal = await cls._upsert_signal(
+                db,
+                account.id,
+                item.code,
+                today,
+                execute_date,
+                signal,
+                reason,
+                close,
+                reset_status=False,
+            )
+            signal_notifications.append(
+                FeishuSignal(
+                    code=item.code,
+                    name=universe_names.get(item.code),
+                    signal=signal,
+                    price=close,
+                    reason=reason,
+                    signal_id=paper_signal.id,
+                    account_id=account.id,
+                    account_name=account.account_name,
+                )
+            )
+
+        await cls._upsert_snapshot(db, account)
+        await db.commit()
+        logger.bind(
+            today=today,
+            execute_date=execute_date,
+            count=len(universe),
+            target_count=len(target_codes),
+            skipped_count=len(result['skipped_codes']),
+            account_name=account.account_name,
+        ).info('组合策略收盘信号计算完成')
+        return signal_notifications
+
     # ---------------------------------------------------------------- 实时轮循
     @classmethod
     async def run_realtime_signal_and_execute(cls, account_name: str | None = None) -> dict[str, Any]:
@@ -880,8 +1021,26 @@ class StockPaperService:
             return 0, 0, []
 
         codes = [item.code for item in universe]
-        universe_names = {item.code: item.name for item in universe}
         positions = {p.code: p for p in await StockPaperDao.list_positions(db, account.id)}
+        if cls._is_portfolio_strategy(account.strategy_name):
+            quotes = await StockRealtimeService.fetch_realtime(codes)
+            quotes_by_code = {q['code']: q for q in quotes}
+            for position in positions.values():
+                quote = quotes_by_code.get(position.code)
+                price = _to_float(quote.get('price')) if quote else None
+                if price is not None and price > 0:
+                    await StockPaperDao.update_position(db, position.id, last_price=price)
+                    position.last_price = price
+            await cls._upsert_snapshot(db, account)
+            await db.commit()
+            logger.bind(
+                today=today,
+                account_name=account.account_name,
+                strategy_name=account.strategy_name,
+            ).info('组合策略账户实时轮循仅刷新净值')
+            return 0, 0, []
+
+        universe_names = {item.code: item.name for item in universe}
         active_count = max(len(codes), 1)
         quotes = await StockRealtimeService.fetch_realtime(codes)
         quotes_by_code = {q['code']: q for q in quotes}
@@ -1101,9 +1260,15 @@ class StockPaperService:
                 return {'synced': [], 'failed': {}, 'message': '模拟账户未初始化或非激活'}
 
             codes: set[str] = set()
+            has_portfolio_account = False
             for account in accounts:
                 universe = await StockPaperDao.get_universe(db, account.id)
                 codes.update(item.code for item in universe)
+                if cls._is_portfolio_strategy(account.strategy_name):
+                    has_portfolio_account = True
+
+            if has_portfolio_account:
+                codes.add(PORTFOLIO_BENCHMARK_CODE)
 
         if not codes:
             logger.bind(today=today).info('模拟盘标的池为空，跳过日线同步')
@@ -1237,6 +1402,8 @@ class StockPaperService:
         universe = await StockPaperDao.get_universe(db, account.id)
         universe_names = {item.code: item.name for item in universe}
         active_count = max(len(universe), 1)
+        if cls._is_portfolio_strategy(account.strategy_name):
+            active_count = cls._portfolio_top_n(account.strategy_name) or active_count
         equity = cls._account_equity(account, list(positions.values()))
         total_equity = equity['total_equity']
 

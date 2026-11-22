@@ -25,6 +25,7 @@ from module_stock.service.stock_paper_service import (
     StockPaperService,
 )
 from module_stock.service.stock_realtime_service import StockRealtimeService
+from module_stock.service.stock_signal_service import StockSignalService
 
 
 class FakeDb:
@@ -688,3 +689,121 @@ async def test_remove_from_universe_success_and_invalid(monkeypatch: pytest.Monk
             FakeDb(), PaperUniverseRemoveRequestModel(codes=['600519'])
         )
     assert exc_info.value.message and '均不在当前标的池' in exc_info.value.message
+
+
+@pytest.mark.asyncio
+async def test_portfolio_eod_signal_uses_target_holdings(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """组合策略按目标持仓与实际持仓差异生成买卖信号。"""
+    account = _make_account(strategy_name='stock_pool_research')
+    universe = [
+        _make_universe(code='000001', name='A'),
+        _make_universe(code='600519', name='B'),
+        _make_universe(code='603127', name='C'),
+    ]
+    universe_names = {item.code: item.name for item in universe}
+    positions = {
+        '000001': _make_position(code='000001', quantity=1000),
+        '603127': _make_position(code='603127', quantity=500),
+    }
+    close_prices = {'000001': 10.0, '600519': 20.0, '603127': 30.0, '000300': 4000.0}
+    expected = {
+        'target_codes': ['600519'],
+        'target_count': 1,
+        'close_prices': close_prices,
+        'reasons': {'600519': '组合策略目标买入'},
+        'skipped_codes': {},
+    }
+    calls: list[dict[str, Any]] = []
+
+    def fake_fetch_close(code: str, end_date: str) -> float:
+        return close_prices[code]
+
+    def fake_compute_signal(*args: Any, **kwargs: Any) -> dict[str, Any]:
+        return expected
+
+    async def fake_update_position(db: Any, position_id: int, **values: Any) -> None:
+        return None
+
+    async def fake_upsert_signal(
+        db: Any,
+        account_id: int,
+        code: str,
+        signal_date: str,
+        execute_date: str,
+        signal: str,
+        reason: str,
+        close_price: float,
+        *,
+        reset_status: bool = True,
+    ) -> Any:
+        calls.append({'code': code, 'signal': signal, 'reason': reason, 'price': close_price})
+        return SimpleNamespace(id=len(calls))
+
+    async def fake_snapshot(db: Any, account: Any) -> None:
+        return None
+
+    async def fake_to_thread(func: Any, *args: Any, **kwargs: Any) -> Any:
+        return func(*args, **kwargs)
+
+    monkeypatch.setattr(paper_service_module.asyncio, 'to_thread', fake_to_thread)
+    monkeypatch.setattr(StockPaperService, '_fetch_close', fake_fetch_close)
+    monkeypatch.setattr(StockSignalService, 'compute_portfolio_signal', fake_compute_signal)
+    monkeypatch.setattr(StockPaperDao, 'update_position', fake_update_position)
+    monkeypatch.setattr(StockPaperService, '_upsert_signal', fake_upsert_signal)
+    monkeypatch.setattr(StockPaperService, '_upsert_snapshot', fake_snapshot)
+
+    result = await StockPaperService._run_portfolio_eod_signal_for_account(
+        FakeDb(), account, universe, universe_names, positions, '2026-11-18', '2026-11-19'
+    )
+
+    assert len(result) == 3
+    by_code = {item.code: item.signal for item in result}
+    assert by_code == {'000001': '卖出', '600519': '买入', '603127': '卖出'}
+    signal_by_code = {item['code']: item['signal'] for item in calls}
+    assert signal_by_code == {'000001': '卖出', '600519': '买入', '603127': '卖出'}
+
+
+@pytest.mark.asyncio
+async def test_portfolio_realtime_only_refreshes_prices(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """组合策略账户实时轮循不生成逐票信号。"""
+    account = _make_account(strategy_name='stock_pool_research')
+    universe = [_make_universe(code='000001', name='A')]
+    position = _make_position(code='000001', quantity=1000, last_price=10.0)
+    updated: list[dict[str, Any]] = []
+
+    async def fake_fetch_realtime(codes: list[str]) -> list[dict[str, Any]]:
+        return [{'code': '000001', 'price': 10.5}]
+
+    async def fake_update_position(db: Any, position_id: int, **values: Any) -> None:
+        updated.append(values)
+
+    async def fake_snapshot(db: Any, account: Any) -> None:
+        return None
+
+    async def fake_get_universe(db: Any, account_id: int) -> list[Any]:
+        return universe
+
+    async def fake_list_positions(db: Any, account_id: int) -> list[Any]:
+        return [position]
+
+    monkeypatch.setattr(StockRealtimeService, 'fetch_realtime', fake_fetch_realtime)
+    monkeypatch.setattr(StockPaperDao, 'get_universe', fake_get_universe)
+    monkeypatch.setattr(StockPaperDao, 'list_positions', fake_list_positions)
+    monkeypatch.setattr(StockPaperDao, 'update_position', fake_update_position)
+    monkeypatch.setattr(StockPaperService, '_upsert_snapshot', fake_snapshot)
+
+    executed, skipped, notifications = await StockPaperService._realtime_signal_for_account(
+        FakeDb(), account, '2026-11-18'
+    )
+
+    assert (executed, skipped, notifications) == (0, 0, [])
+    assert updated == [{'last_price': 10.5}]
+    assert position.last_price == 10.5
+
+
+def test_portfolio_top_n_defaults_to_strategy_parameter() -> None:
+    assert StockPaperService._portfolio_top_n('stock_pool_research') == 5
