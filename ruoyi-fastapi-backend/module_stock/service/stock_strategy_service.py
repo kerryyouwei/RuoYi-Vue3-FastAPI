@@ -17,6 +17,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 
 from config.database import DataSourceRegistry
 from exceptions.exception import ServiceException
+from module_stock.dao.market_data_dao import MarketDataDao
 from module_stock.dao.stock_pool_dao import StockPoolDao
 from module_stock.dao.stock_strategy_dao import StockStrategyDao
 from module_stock.entity.do.stock_strategy_do import StockStrategyRun, StockStrategyValidation
@@ -323,7 +324,7 @@ class StockStrategyService:
 
     @classmethod
     def _is_stock_day_data_complete(cls, data: Any, start_date: str, end_date: str) -> bool:
-        """判断MongoDB日线数据是否覆盖请求区间（允许节假日与短期停牌误差）。"""
+        """判断MySQL日线数据是否覆盖请求区间（允许节假日与短期停牌误差）。"""
         if data is None or getattr(data, 'empty', True):
             return False
         start = date.fromisoformat(str(start_date)[:10])
@@ -339,11 +340,11 @@ class StockStrategyService:
 
     @classmethod
     def _ensure_stock_day_data(cls, code: str, start_date: str, end_date: str) -> None:
-        """回测前检查MongoDB日线完整性，缺失时自动从Baostock补齐（失败不阻断回测）。"""
-        data = cls._load_qa_daily_data(code, start_date, end_date, index=False)
+        """回测前检查MySQL日线完整性，缺失时自动从Baostock补齐（失败不阻断回测）。"""
+        data = cls._load_daily_data(code, start_date, end_date, index=False)
         if cls._is_stock_day_data_complete(data, start_date, end_date):
             return
-        logger.bind(code=code, start=start_date, end=end_date).info('MongoDB日线数据不完整，尝试从Baostock自动补齐')
+        logger.bind(code=code, start=start_date, end=end_date).info('MySQL日线数据不完整，尝试从Baostock自动补齐')
         try:
             with cls._BAOSTOCK_IMPORT_LOCK:
                 result = StockDayService._import_stock_day_data(
@@ -741,26 +742,19 @@ class StockStrategyService:
         return await StockStrategyDao.list_validations(db, query)
 
     @staticmethod
-    def _load_qa_daily_data(code: str, start: str, end: str, index: bool = False):
+    def _load_daily_data(code: str, start: str, end: str, index: bool = False) -> Any:
         try:
-            import pandas as pd
-            import QUANTAXIS as QA
+            import pandas as pd  # noqa: F401
         except ImportError as exc:
-            raise RuntimeError('缺少 QUANTAXIS 或 pandas，无法加载行情数据') from exc
+            raise RuntimeError('缺少 pandas，无法加载行情数据') from exc
 
-        fetcher = getattr(QA, 'QA_fetch_index_day_adv' if index else 'QA_fetch_stock_day_adv', None)
-        if fetcher is None:
+        try:
+            return MarketDataDao.fetch_daily_frame(code, start, end, index=index)
+        except Exception as exc:
+            logger.bind(code=code, start=start, end=end, index=index).warning(
+                f'读取MySQL日线数据失败：{exc}'
+            )
             return None
-        stock_data = fetcher(code, start, end)
-        if stock_data is None or stock_data.data.empty:
-            return None
-        data = stock_data.data.reset_index().copy()
-        data['datetime'] = pd.to_datetime(data['date'])
-        data = data.set_index('datetime')
-        columns = ['open', 'high', 'low', 'close', 'volume']
-        data[columns] = data[columns].apply(pd.to_numeric, errors='coerce')
-        data = data.dropna(subset=columns)
-        return data[columns].sort_index() if not data.empty else None
 
     @staticmethod
     def _load_tencent_etf_data(code: str, start: str, end: str):
@@ -768,21 +762,21 @@ class StockStrategyService:
 
         data = fetch_etf_daily(code, start, end)
         if data is not None and not data.empty:
-            # 回测用的腾讯行情兜底数据同步回 MongoDB，数据获取页面可直接查询。
+            # 回测用的腾讯行情兜底数据同步回 MySQL，数据获取页面可直接查询。
             StockStrategyService._persist_stock_day_data(code, data)
         return data
 
     @classmethod
     def _load_stock_data(cls, code: str, start: str, end: str):
         """兼容股票、指数和腾讯ETF前复权日线的统一入口。"""
-        data = cls._load_qa_daily_data(code, start, end, index=False)
+        data = cls._load_daily_data(code, start, end, index=False)
         if data is not None:
-            # Mongo 中可能残留早前回测写入的旧区间；不能只要非空就直接返回，
+            # MySQL 中可能残留早前回测写入的旧区间；不能只要非空就直接返回，
             # 否则请求区间尾部新增交易日不会被兜底数据补齐。
             if cls._is_stock_day_data_complete(data, start, end):
                 return data
             cls._ensure_stock_day_data(code, start, end)
-            refreshed = cls._load_qa_daily_data(code, start, end, index=False)
+            refreshed = cls._load_daily_data(code, start, end, index=False)
             if refreshed is not None and cls._is_stock_day_data_complete(refreshed, start, end):
                 return refreshed
             fallback = cls._load_tencent_etf_data(code, start, end)
@@ -790,7 +784,7 @@ class StockStrategyService:
                 return data
             return cls._merge_stock_day_data(data, fallback)
 
-        data = cls._load_qa_daily_data(code, start, end, index=True)
+        data = cls._load_daily_data(code, start, end, index=True)
         if data is not None:
             if cls._is_stock_day_data_complete(data, start, end):
                 return data
@@ -803,20 +797,18 @@ class StockStrategyService:
 
     @staticmethod
     def _merge_stock_day_data(primary: Any, fallback: Any):
-        """优先保留 Mongo 已有数据，并用兜底数据补齐缺失日期。"""
+        """优先保留 MySQL 已有数据，并用兜底数据补齐缺失日期。"""
         combined = primary.combine_first(fallback)
         combined = combined[["open", "high", "low", "close", "volume"]].sort_index()
         return combined.dropna(subset=["open", "high", "low", "close", "volume"])
 
     @classmethod
     def _persist_stock_day_data(cls, code: str, data: Any) -> None:
-        """将腾讯兜底日线按 QUANTAXIS schema 写入 MongoDB（失败不阻断回测）。"""
+        """将腾讯兜底日线写入 MySQL（失败不阻断回测）。"""
         try:
             import pandas as pd
-            import QUANTAXIS as QA
-            from pymongo import UpdateOne
         except ImportError as exc:
-            logger.bind(code=code).warning(f'缺少 QUANTAXIS/pymongo，跳过回测日线回写：{exc}')
+            logger.bind(code=code).warning(f'缺少 pandas，跳过回测日线回写：{exc}')
             return
 
         try:
@@ -841,30 +833,16 @@ class StockStrategyService:
             frame['vol'] = frame['vol'].astype(float)
             # 腾讯兜底接口没有成交额；用成交均价近似，保证日线查询页字段完整。
             frame['amount'] = ((frame['open'] + frame['high'] + frame['low'] + frame['close']) / 4 * frame['vol']).round(2)
-            frame['date_stamp'] = frame['date'].map(QA.QA_util_date_stamp).astype(float)
-            frame['time_stamp'] = frame['date'].map(QA.QA_util_time_stamp).astype(float)
             records = frame.to_dict(orient='records')
-
-            collections = [QA.DATABASE.stock_day]
+            MarketDataDao.upsert_daily_kline(records, index=False)
             if code in _INDEX_CODES:
-                collections.append(QA.DATABASE.index_day)
-            for collection in collections:
-                collection.create_index([('code', 1), ('date_stamp', 1)])
-                operations = [
-                    UpdateOne(
-                        {'code': record['code'], 'date_stamp': record['date_stamp']},
-                        {'$set': record},
-                        upsert=True,
-                    )
-                    for record in records
-                ]
-                if operations:
-                    collection.bulk_write(operations, ordered=False)
+                MarketDataDao.upsert_daily_kline(records, index=True)
             logger.bind(code=code, fetched=len(records), start=frame['date'].min(), end=frame['date'].max()).info(
-                '回测兜底日线已回写 MongoDB'
+                '回测兜底日线已回写 MySQL'
             )
         except Exception as exc:
-            logger.bind(code=code).warning(f'回测兜底日线回写 MongoDB 失败（不阻断回测）：{exc}')
+            logger.bind(code=code).warning(f'回测兜底日线回写 MySQL 失败（不阻断回测）：{exc}')
+
     @staticmethod
     def _finite(value: Any) -> float | None:
         if value is None:

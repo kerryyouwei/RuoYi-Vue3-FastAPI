@@ -23,7 +23,7 @@ stock_day_controller = APIRouterPro(
 @stock_day_controller.get(
     '/list',
     summary='获取股票日线数据接口',
-    description='用于从QUANTAXIS使用的MongoDB中获取指定股票和日期范围的日线数据',
+    description='用于从QUANTAXIS使用的MySQL中获取指定股票和日期范围的日线数据',
     response_model=PageResponseModel[StockDayModel],
 )
 async def get_stock_day_list(
@@ -42,7 +42,7 @@ async def get_stock_day_list(
 @stock_day_controller.post(
     '/import',
     summary='导入股票日线数据接口',
-    description='用于从Baostock获取股票日线数据并写入QUANTAXIS使用的MongoDB',
+    description='用于从Baostock获取股票日线数据并写入QUANTAXIS使用的MySQL',
     response_model=DataResponseModel[StockDayImportResultModel],
 )
 async def import_stock_day_data(

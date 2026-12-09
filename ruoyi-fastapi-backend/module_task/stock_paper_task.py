@@ -23,6 +23,6 @@ async def run_stock_paper_realtime() -> None:
 
 
 async def run_stock_paper_daily_sync() -> None:
-    """每个交易日09:15开盘前同步标的池日线数据到MongoDB。"""
+    """每个交易日09:15开盘前同步标的池日线数据到MySQL。"""
     await StockPaperService.run_daily_sync()
     logger.bind(task_name='run_stock_paper_daily_sync').info('标的池日线同步任务执行完成')

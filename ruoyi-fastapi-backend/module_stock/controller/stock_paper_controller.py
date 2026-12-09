@@ -350,7 +350,7 @@ async def get_paper_realtime_quotes(
 @stock_paper_controller.post(
     '/daily-sync/run',
     summary='手动触发标的池日线同步',
-    description='开盘前同步模拟盘标的池所有股票的日线数据到MongoDB，确保收盘信号使用最新K线',
+    description='开盘前同步模拟盘标的池所有股票的日线数据到MySQL，确保收盘信号使用最新K线',
     response_model=ResponseBaseModel,
     dependencies=[UserInterfaceAuthDependency('stock:paper:execute')],
 )

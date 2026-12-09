@@ -1,3 +1,4 @@
+import math
 from datetime import date as date_type
 from typing import Any
 
@@ -5,6 +6,7 @@ import anyio
 
 from common.vo import PageModel
 from exceptions.exception import ServiceException
+from module_stock.dao.market_data_dao import MarketDataDao
 from module_stock.entity.vo.stock_day_vo import (
     StockDayImportModel,
     StockDayImportResultModel,
@@ -15,9 +17,7 @@ from utils.page_util import PageUtil
 
 
 class StockDayService:
-    """
-    股票日线数据服务层
-    """
+    """股票日线数据服务层，MySQL为唯一持久化存储。"""
 
     @classmethod
     async def get_stock_day_list(cls, query: StockDayQueryModel) -> PageModel[StockDayModel]:
@@ -29,84 +29,51 @@ class StockDayService:
 
     @staticmethod
     def _fetch_stock_day_list(query: StockDayQueryModel) -> PageModel[StockDayModel]:
-        try:
-            import QUANTAXIS as QA  # noqa: PLC0415
-        except ImportError as exc:
-            raise ServiceException(message='QUANTAXIS未安装，无法查询股票日线数据') from exc
-
         start = query.start.isoformat()
         end = query.end.isoformat()
 
         try:
-            data = QA.QA_fetch_stock_day_adv(query.code, start, end)
+            records = MarketDataDao.fetch_daily_kline(query.code, start, end)
         except Exception as exc:
-            raise ServiceException(message='MongoDB股票日线数据查询失败') from exc
+            raise ServiceException(message='MySQL股票日线数据查询失败') from exc
 
-        if data is None or data.data.empty:
+        if not records:
             raise ServiceException(message=f'未查询到股票{query.code}在{start}至{end}的日线数据')
 
-        frame = data.data.reset_index()
-        if 'volume' not in frame.columns and 'vol' in frame.columns:
-            frame = frame.rename(columns={'vol': 'volume'})
-
-        required_columns = {'date', 'code', 'open', 'high', 'low', 'close', 'volume', 'amount'}
-        missing_columns = required_columns.difference(frame.columns)
-        if missing_columns:
-            missing_text = '、'.join(sorted(missing_columns))
-            raise ServiceException(message=f'MongoDB股票日线数据缺少字段：{missing_text}')
-
-        stock_day_list = [StockDayService._build_stock_day_model(record) for record in frame.to_dict(orient='records')]
+        stock_day_list = [StockDayService._build_stock_day_model(record) for record in records]
         return PageUtil.get_page_obj(stock_day_list, query.page_num, query.page_size)
 
     @staticmethod
     def _import_stock_day_data(query: StockDayImportModel) -> StockDayImportResultModel:
         try:
-            import QUANTAXIS as QA  # noqa: PLC0415
-            from pymongo import UpdateOne  # noqa: PLC0415
+            from QUANTAXIS.QAFetch.QABaostock import QA_fetch_get_stock_day  # noqa: PLC0415
         except ImportError as exc:
-            raise ServiceException(message='QUANTAXIS或pymongo未安装，无法导入股票日线数据') from exc
+            raise ServiceException(message='缺少QUANTAXIS，无法导入股票日线数据') from exc
 
         start = query.start.isoformat()
         end = query.end.isoformat()
 
         try:
-            data_frame = QA.QA_fetch_get_stock_day('baostock', query.code, start, end, if_fq='01')
+            data_frame = QA_fetch_get_stock_day(query.code, start, end, if_fq='01')
         except Exception as exc:
             raise ServiceException(message=f'从Baostock获取股票{query.code}日线数据失败') from exc
 
         if data_frame is None or data_frame.empty:
             raise ServiceException(message=f'未从Baostock获取到股票{query.code}在{start}至{end}的数据')
 
-        mongo_frame = data_frame.copy()
-        if 'volume' in mongo_frame.columns:
-            mongo_frame = mongo_frame.rename(columns={'volume': 'vol'})
-        if 'code' not in mongo_frame.columns or 'date' not in mongo_frame.columns:
+        if 'code' not in data_frame.columns or 'date' not in data_frame.columns:
             raise ServiceException(message='Baostock返回数据缺少code或date字段')
 
-        mongo_frame['code'] = mongo_frame['code'].astype(str)
-        mongo_frame['date'] = mongo_frame['date'].astype(str)
-
         try:
-            records = QA.QA_util_to_json_from_pandas(mongo_frame.reset_index(drop=True))
-            collection = QA.DATABASE.stock_day
-            collection.create_index([('code', 1), ('date_stamp', 1)])
-            operations = [
-                UpdateOne(
-                    {'code': record['code'], 'date_stamp': record['date_stamp']},
-                    {'$set': record},
-                    upsert=True,
-                )
-                for record in records
-            ]
-            result = collection.bulk_write(operations, ordered=False) if operations else None
+            raw_records = data_frame.reset_index(drop=True).to_dict(orient='records')
+            records = [StockDayService._normalize_daily_record(record) for record in raw_records]
+            inserted_count, updated_count = MarketDataDao.upsert_daily_kline(records, index=False)
         except Exception as exc:
-            raise ServiceException(message='股票日线数据写入MongoDB失败') from exc
+            raise ServiceException(message='股票日线数据写入MySQL失败') from exc
 
-        inserted_count = result.upserted_count if result else 0
-        updated_count = result.modified_count if result else 0
         fetched_count = len(records)
         message = (
-            f'股票{query.code}从{start}至{end}的数据导入MongoDB完成，'
+            f'股票{query.code}从{start}至{end}的数据导入MySQL完成，'
             f'共获取{fetched_count}条，新增{inserted_count}条，更新{updated_count}条'
         )
         return StockDayImportResultModel(
@@ -120,12 +87,53 @@ class StockDayService:
         )
 
     @staticmethod
+    def _clean_float(value: Any, *, required: bool = False) -> float | None:
+        if value is None:
+            if required:
+                raise ValueError('日线数据缺少数值字段')
+            return None
+        try:
+            number = float(value)
+        except (TypeError, ValueError) as exc:
+            if required:
+                raise ValueError('日线数值字段无法转换') from exc
+            return None
+        if not math.isfinite(number):
+            if required:
+                raise ValueError('日线数值字段不是有限数字')
+            return None
+        return number
+
+    @staticmethod
+    def _normalize_daily_record(record: dict[str, Any]) -> dict[str, Any]:
+        """把Baostock/QUANTAXIS日线行转换为MySQL存储行。"""
+        volume_key = 'vol' if 'vol' in record else 'volume'
+        if volume_key not in record:
+            raise ValueError('日线数据缺少成交量字段')
+
+        values = {
+            name: StockDayService._clean_float(record.get(name), required=True)
+            for name in ('open', 'high', 'low', 'close', volume_key)
+        }
+        return {
+            'code': str(record['code']).strip(),
+            'date': str(record['date'])[:10],
+            'open': values['open'],
+            'high': values['high'],
+            'low': values['low'],
+            'close': values['close'],
+            'vol': values[volume_key],
+            'amount': StockDayService._clean_float(record.get('amount')),
+            'date_stamp': StockDayService._clean_float(record.get('date_stamp')),
+            'time_stamp': StockDayService._clean_float(record.get('time_stamp')),
+        }
+
+    @staticmethod
     def _build_stock_day_model(record: dict[str, Any]) -> StockDayModel:
         record_date = record['date']
         if hasattr(record_date, 'date'):
             record_date = record_date.date()
-        elif not isinstance(record_date, date_type):
-            record_date = date_type.fromisoformat(str(record_date)[:10])
+        record_date = record_date.isoformat() if isinstance(record_date, date_type) else str(record_date)[:10]
 
         return StockDayModel(
             date=record_date,
@@ -135,5 +143,5 @@ class StockDayService:
             low=float(record['low']),
             close=float(record['close']),
             volume=float(record['volume']),
-            amount=float(record['amount']),
+            amount=float(record.get('amount') or 0),
         )

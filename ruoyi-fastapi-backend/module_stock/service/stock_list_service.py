@@ -4,18 +4,18 @@ import anyio
 
 from common.vo import PageModel
 from exceptions.exception import ServiceException
+from module_stock.dao.market_data_dao import MarketDataDao
 from module_stock.entity.vo.stock_list_vo import (
     StockListImportResultModel,
     StockListModel,
     StockListQueryModel,
 )
+from utils.log_util import logger
 from utils.page_util import PageUtil
 
 
 class StockListService:
-    """
-    股票列表服务层
-    """
+    """A股股票列表服务层，MySQL为唯一持久化存储。"""
 
     @classmethod
     async def get_stock_list(cls, query: StockListQueryModel) -> PageModel[StockListModel]:
@@ -28,14 +28,9 @@ class StockListService:
     @staticmethod
     def _fetch_stock_list(query: StockListQueryModel) -> PageModel[StockListModel]:
         try:
-            import QUANTAXIS as QA  # noqa: PLC0415
-        except ImportError as exc:
-            raise ServiceException(message='QUANTAXIS未安装，无法查询股票列表') from exc
-
-        try:
-            records = list(QA.DATABASE.stock_list.find({}, {'_id': 0}).sort('code', 1))
+            records = MarketDataDao.fetch_stock_list(query.code, query.name, query.sse)
         except Exception as exc:
-            raise ServiceException(message='MongoDB股票列表查询失败') from exc
+            raise ServiceException(message='MySQL股票列表查询失败') from exc
 
         if not records:
             raise ServiceException(message='未查询到股票列表数据，请先获取数据')
@@ -54,13 +49,12 @@ class StockListService:
     @staticmethod
     def _import_stock_list() -> StockListImportResultModel:
         try:
-            import QUANTAXIS as QA  # noqa: PLC0415
-            from pymongo import UpdateOne  # noqa: PLC0415
+            from QUANTAXIS.QAFetch.QABaostock import QA_fetch_get_stock_list  # noqa: PLC0415
         except ImportError as exc:
-            raise ServiceException(message='QUANTAXIS或pymongo未安装，无法导入股票列表') from exc
+            raise ServiceException(message='缺少QUANTAXIS，无法导入股票列表') from exc
 
         try:
-            frame = QA.QA_fetch_get_stock_list(package='baostock')
+            frame = QA_fetch_get_stock_list()
         except Exception as exc:
             raise ServiceException(message='从Baostock获取股票列表失败') from exc
 
@@ -69,24 +63,21 @@ class StockListService:
 
         try:
             frame = StockListService._normalize_stock_frame(frame)
-            records = QA.QA_util_to_json_from_pandas(frame.reset_index(drop=True))
-            collection = QA.DATABASE.stock_list
-            collection.create_index([('code', 1)])
-            operations = [
-                UpdateOne({'code': record['code']}, {'$set': record}, upsert=True)
-                for record in records
-            ]
-            result = collection.bulk_write(operations, ordered=False) if operations else None
+            records = []
+            for raw_record in frame.reset_index(drop=True).to_dict(orient='records'):
+                model = StockListService._build_stock_list_model(raw_record)
+                if model is not None:
+                    records.append(model.model_dump(by_alias=False))
+            inserted_count, updated_count = MarketDataDao.upsert_stock_list(records)
         except ServiceException:
             raise
         except Exception as exc:
-            raise ServiceException(message='股票列表写入MongoDB失败') from exc
+            logger.bind(record_count=len(records)).exception(f'股票列表写入MySQL失败：{exc}')
+            raise ServiceException(message='股票列表写入MySQL失败') from exc
 
-        inserted_count = result.upserted_count if result else 0
-        updated_count = result.modified_count if result else 0
         fetched_count = len(records)
         message = (
-            f'A股股票列表导入MongoDB完成，共获取{fetched_count}条，'
+            f'A股股票列表导入MySQL完成，共获取{fetched_count}条，'
             f'新增{inserted_count}条，更新{updated_count}条'
         )
         return StockListImportResultModel(
@@ -135,11 +126,6 @@ class StockListService:
         return text
 
     @staticmethod
-    def _clean_optional_text(value: Any) -> str | None:
-        text = StockListService._clean_text(value)
-        return text or None
-
-    @staticmethod
     def _clean_optional_date(value: Any) -> str | None:
         text = StockListService._clean_text(value)
         return text[:10] if text else None
@@ -182,10 +168,3 @@ class StockListService:
             ),
             status=status,
         )
-
-
-
-
-
-
-

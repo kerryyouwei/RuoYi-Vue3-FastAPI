@@ -13,7 +13,7 @@ async def collect_stock_realtime_and_signal(
     package: str = REALTIME_PACKAGE,
 ) -> None:
     """
-    每个交易日收盘后采集实时行情写入MongoDB，并按 Jk MA5 突破规则打印交易信号日志
+    每个交易日收盘后采集实时行情写入MySQL，并按 Jk MA5 突破规则打印交易信号日志
 
     :param codes: 股票代码列表，默认使用 WATCH_CODES 固定股票池
     :param package: QUANTAXIS 实时行情数据源，默认 tdx
