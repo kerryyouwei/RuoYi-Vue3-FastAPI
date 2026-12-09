@@ -12,6 +12,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from config.database import DataSourceRegistry
 from config.env import FeishuNotifyConfig
 from exceptions.exception import ServiceException
+from module_stock.dao.market_data_dao import MarketDataDao
 from module_stock.dao.stock_paper_dao import StockPaperDao
 from module_stock.dao.stock_pool_dao import StockPoolDao
 from module_stock.dao.stock_scan_dao import StockScanDao
@@ -131,58 +132,36 @@ class StockPaperService:
 
     @staticmethod
     def _latest_price_from_realtime(code: str, on_date: str | None = None) -> float | None:
-        """优先读取 QUANTAXIS stock_realtime 当日已采集的最新价。"""
+        """优先读取 MySQL stock_realtime 当日已采集的最新价。"""
         try:
-            import QUANTAXIS as QA  # noqa: PLC0415
-        except Exception:
-            return None
-        try:
-            collection = QA.DATABASE.stock_realtime
-            query: dict[str, Any] = {'code': code}
-            if on_date:
-                query['date'] = {'$eq': on_date}
-            cursor = collection.find(query, {'_id': 0, 'price': 1, 'date': 1}).sort('date', -1).limit(1)
-            documents = list(cursor)
-            if documents:
-                return _to_float(documents[0].get('price'))
+            return MarketDataDao.latest_realtime_price(code, on_date)
         except Exception as exc:
             logger.bind(code=code).warning(f'股票{code}读取stock_realtime最新价失败：{exc}')
         return None
 
     @staticmethod
     def _latest_daily_close(code: str, end_date: str) -> float | None:
-        """退化方案：读取 QUANTAXIS 最新日线收盘价。"""
+        """退化方案：读取 MySQL 最新日线收盘价。"""
         try:
-            import QUANTAXIS as QA  # noqa: PLC0415
-        except Exception:
-            return None
-        try:
-            data = QA.QA_fetch_stock_day_adv(code, '2000-01-01', end_date)
-            if data is None or data.data.empty:
-                return None
-            return _to_float(data.data.iloc[-1]['close'])
+            return MarketDataDao.latest_daily_close(code, end_date)
         except Exception as exc:
-            logger.bind(code=code).warning(f'股票{code}读取QA日线最新收盘价失败：{exc}')
+            logger.bind(code=code).warning(f'股票{code}读取stock_day日线最新收盘价失败：{exc}')
         return None
 
     @staticmethod
     def _open_from_qa(code: str) -> float | None:
-        """优先读取 QUANTAXIS tdx 实时行情的开盘价。"""
+        """优先读取 TDX 实时行情的开盘价。"""
         try:
-            import QUANTAXIS as QA  # noqa: PLC0415
-        except Exception:
-            return None
-        try:
-            frame = QA.QA_fetch_get_stock_realtime(package='tdx', code=[code])
-            if frame is None or frame.empty:
+            rows_by_code = StockRealtimeService._fetch_realtime_rows([code])
+            row = rows_by_code.get(code)
+            if not row:
                 return None
-            row = frame.reset_index().iloc[0].to_dict()
             open_price = _to_float(row.get('open')) or _to_float(row.get('open_price'))
             if open_price is not None:
                 return open_price
             return _to_float(row.get('price'))
         except Exception as exc:
-            logger.bind(code=code).warning(f'股票{code}读取QA实时开盘价失败：{exc}')
+            logger.bind(code=code).warning(f'股票{code}读取TDX实时开盘价失败：{exc}')
         return None
 
     @staticmethod
@@ -246,25 +225,12 @@ class StockPaperService:
             return None
 
     @staticmethod
-    def _stock_names_from_mongo(codes: list[str]) -> dict[str, str]:
-        """从 MongoDB stock_list 集合查询股票名称映射。"""
+    def _stock_names_from_mysql(codes: list[str]) -> dict[str, str]:
+        """从 MySQL stock_list 表查询股票名称映射。"""
         try:
-            import QUANTAXIS as QA  # noqa: PLC0415
-        except ImportError:
-            return {}
-        try:
-            docs = list(
-                QA.DATABASE.stock_list.find({'code': {'$in': codes}}, {'_id': 0, 'code': 1, 'name': 1, 'code_name': 1})
-            )
+            return MarketDataDao.get_stock_names(codes)
         except Exception:
             return {}
-        result: dict[str, str] = {}
-        for doc in docs:
-            code = str(doc.get('code') or '').strip()
-            name = str(doc.get('name') or doc.get('code_name') or '').strip()
-            if code and name and name.lower() not in {'nan', 'none', ''}:
-                result[code] = name
-        return result
 
     @classmethod
     def _fill_page_names(cls, page: PageModel) -> None:
@@ -279,7 +245,7 @@ class StockPaperService:
                     missing_codes.append(code)
         if not missing_codes:
             return
-        name_map = cls._stock_names_from_mongo(missing_codes)
+        name_map = cls._stock_names_from_mysql(missing_codes)
         for row in page.rows:
             if isinstance(row, dict) and not row.get('name'):
                 code = str(row.get('code') or '').strip()
@@ -437,7 +403,7 @@ class StockPaperService:
         source_batch_id = request.source_batch_id or pool_source
         name_map = dict(pool_name_map)
         missing_codes = [code for code in codes if code not in name_map]
-        name_map.update(cls._stock_names_from_mongo(missing_codes))
+        name_map.update(cls._stock_names_from_mysql(missing_codes))
 
         added_count = 0
         skipped_count = 0
@@ -520,7 +486,7 @@ class StockPaperService:
         codes, pool_name_map, _pool_source = await cls._resolve_pool_codes(db, request.pool_name, list(request.codes))
         name_map = dict(pool_name_map)
         missing_codes = [code for code in codes if code not in name_map]
-        name_map.update(cls._stock_names_from_mongo(missing_codes))
+        name_map.update(cls._stock_names_from_mysql(missing_codes))
         for code in codes:
             await StockPaperDao.add_universe(
                 db,
@@ -632,7 +598,7 @@ class StockPaperService:
         await cls._refresh_position_prices(db, positions)
         missing_pos = [p for p in positions if not p.name]
         if missing_pos:
-            name_map = cls._stock_names_from_mongo([p.code for p in missing_pos])
+            name_map = cls._stock_names_from_mysql([p.code for p in missing_pos])
             for p in missing_pos:
                 name = name_map.get(p.code)
                 if name:
@@ -670,7 +636,7 @@ class StockPaperService:
         items = await StockPaperDao.list_universe(db, account.id, status=status)
         missing_uni = [i for i in items if not i.name]
         if missing_uni:
-            name_map = cls._stock_names_from_mongo([i.code for i in missing_uni])
+            name_map = cls._stock_names_from_mysql([i.code for i in missing_uni])
             for i in missing_uni:
                 name = name_map.get(i.code)
                 if name:
@@ -714,7 +680,7 @@ class StockPaperService:
             return []
         missing = [item for item in universe if not item.name]
         if missing:
-            name_map = cls._stock_names_from_mongo([i.code for i in missing])
+            name_map = cls._stock_names_from_mysql([i.code for i in missing])
             for item in missing:
                 name = name_map.get(item.code)
                 if name:
@@ -1244,7 +1210,7 @@ class StockPaperService:
     # ---------------------------------------------------------------- 标的池日线同步
     @classmethod
     async def run_daily_sync(cls, account_name: str | None = None) -> dict[str, Any]:
-        """开盘前同步标的池日线数据到MongoDB，确保收盘信号使用最新K线。
+        """开盘前同步标的池日线数据到MySQL，确保收盘信号使用最新K线。
 
         account_name 为空时合并全部 active 账户的标的池（去重）后统一同步。
         """
@@ -1756,7 +1722,7 @@ class StockPaperService:
             raise ServiceException(message='请至少提供一只股票（codes / poolName / poolCodes 三选一）')
         source_type = 'pool' if source_ref else (request.source_type or 'manual')
         missing_codes = [code for code in codes if code not in name_map]
-        name_map.update(cls._stock_names_from_mongo(missing_codes))
+        name_map.update(cls._stock_names_from_mysql(missing_codes))
 
         added_count = 0
         skipped_count = 0
