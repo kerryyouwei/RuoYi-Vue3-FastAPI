@@ -451,6 +451,12 @@ class StockStrategyService:
             }
             logger.bind(feeds=len(cerebro.datas), code=code, universe_info=universe_info).info('组合策略行情数据加载完成')
 
+            # 声明了 pool_codes 参数的策略（如 ML 类策略用股票池扩充训练样本）
+            # 在批量回测时自动注入股票池代码；未声明该参数的策略不受影响。
+            declared_params = {name for name, _ in strategy_cls.params._getitems()}
+            if pool_codes and 'pool_codes' in declared_params:
+                strategy_params.setdefault('pool_codes', ','.join(dict.fromkeys(pool_codes)))
+
             cerebro.addstrategy(
                 cls._live_start_strategy(strategy_cls, signal_start_date),
                 **strategy_params,
