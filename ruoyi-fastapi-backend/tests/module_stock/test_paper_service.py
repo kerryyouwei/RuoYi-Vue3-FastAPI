@@ -589,7 +589,7 @@ async def test_add_to_universe_whole_pool_and_manual(monkeypatch: pytest.MonkeyP
     assert len(logs) == 2
 
     monkeypatch.setattr(
-        StockPaperService, '_stock_names_from_mongo', staticmethod(lambda codes: {'300750': '宁德时代'})
+        StockPaperService, '_stock_names_from_db', staticmethod(lambda codes: {'300750': '宁德时代'})
     )
     result3 = await StockPaperService.add_to_universe(FakeDb(), PaperUniverseAddRequestModel(codes=['300750']))
     assert result3['addedCount'] == 1

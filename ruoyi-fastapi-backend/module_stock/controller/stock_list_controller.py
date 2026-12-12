@@ -22,7 +22,7 @@ stock_list_controller = APIRouterPro(
 @stock_list_controller.get(
     '/list',
     summary='获取A股股票列表接口',
-    description='用于从QUANTAXIS使用的MongoDB中分页查询A股股票列表',
+    description='用于从MySQL stock_list_cache 表中分页查询A股股票列表',
     response_model=PageResponseModel[StockListModel],
 )
 async def get_stock_list(
@@ -40,7 +40,7 @@ async def get_stock_list(
 @stock_list_controller.post(
     '/import',
     summary='导入A股股票列表接口',
-    description='用于从Baostock获取A股股票列表并写入QUANTAXIS使用的MongoDB',
+    description='用于从Baostock获取A股股票列表并写入MySQL stock_list_cache 表',
     response_model=DataResponseModel[StockListImportResultModel],
 )
 async def import_stock_list_data(

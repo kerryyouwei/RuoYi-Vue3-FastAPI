@@ -6,7 +6,7 @@
   "license": "MIT",
   "type": "module",
   "scripts": {
-    "dev": "NODE_OPTIONS=--max-old-space-size=1024 vite",
+    "dev": "cross-env NODE_OPTIONS=--max-old-space-size=1024 vite",
     "build:prod": "vite build",
     "build:docker": "vite build --mode docker",
     "build:stage": "vite build --mode staging",
@@ -55,6 +55,7 @@
   },
   "devDependencies": {
     "@vitejs/plugin-vue": "5.2.4",
+    "cross-env": "^10.1.0",
     "less": "^4.2.0",
     "sass-embedded": "1.97.2",
     "unplugin-auto-import": "0.18.6",

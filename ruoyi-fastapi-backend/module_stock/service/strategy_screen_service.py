@@ -68,6 +68,44 @@ def _stock_passes_risk_filters(code: str, name: str | None, risk_filters: dict) 
     return not any(prefix and code.startswith(str(prefix)) for prefix in prefixes)
 
 
+def _evaluate_stocks_chunk(
+    grouped,
+    codes: list[str],
+    runtime_spec: list[dict],
+    screen_context: dict,
+    batch_id: str,
+    formula_code: str,
+    name_map: dict,
+) -> list['StrategyScreenResult']:
+    """同步评估一批股票，供线程池调用，避免阻塞事件循环。"""
+    records: list[StrategyScreenResult] = []
+    for pure_code in codes:
+        stock_group_raw = grouped.get_group(pure_code)
+        available_columns = [
+            c for c in ('date', 'open', 'high', 'low', 'close', 'volume', 'turn')
+            if c in stock_group_raw.columns
+        ]
+        stock_group = stock_group_raw[available_columns].copy()
+        stock_group['date'] = stock_group['date'].astype(str)
+        stock_group = stock_group.sort_values('date')
+        eval_context = {**screen_context, 'code': str(pure_code)}
+        selected, condition_results, metrics, fail_reason = strategy_conditions.evaluate_stock(
+            stock_group, runtime_spec, context=eval_context
+        )
+        records.append(StrategyScreenResult(
+            batch_id=batch_id,
+            formula_code=formula_code,
+            code=str(pure_code)[:6],
+            name=name_map.get(pure_code),
+            calc_date=date.today(),
+            selected=1 if selected else 0,
+            condition_results=_sanitize_json(condition_results),
+            metrics=_sanitize_json(metrics),
+            fail_reason=fail_reason or None,
+        ))
+    return records
+
+
 class StrategyScreenService:
     """通用策略选股主服务。"""
 
@@ -291,7 +329,9 @@ class StrategyScreenService:
             await cls.update_batch_progress(db, batch, '步骤2.5/4：计算多因子综合评分(9大类因子+IC加权+Lasso)')
             composite_params = composite_blocks[0].get('params') or {}
             factor_start = time.time()
-            factor_scores, factor_meta = StrategyFactorEngine.compute_composite_scores(kline_df, fin_df, composite_params)
+            factor_scores, factor_meta = await asyncio.to_thread(
+                StrategyFactorEngine.compute_composite_scores, kline_df, fin_df, composite_params
+            )
             screen_context['factor_scores'] = factor_scores
             logger.info(
                 f'多因子综合评分完成 batch={batch.batch_id} 股票数={len(factor_scores)} '
@@ -303,43 +343,37 @@ class StrategyScreenService:
                 f'步骤2.5/4完成：多因子评分覆盖{len(factor_scores)}只，降级类别={degraded}',
             )
 
-        # 3. 逐股票评估
+        # 3. 逐股票评估（分块丢线程池执行，避免阻塞事件循环导致其它接口超时）
         records: list[StrategyScreenResult] = []
         total_count = 0
         if not kline_df.empty:
             kline_df['pure_code'] = kline_df['code'].str.split('.').str[1]
-            grouped = kline_df.sort_values('date').groupby('pure_code')
+            kline_df = kline_df.sort_values('date')
+            grouped = kline_df.groupby('pure_code')
             name_map = dict(zip(stock_list['pure_code'], stock_list['code_name'], strict=False))
-            stock_total = len(grouped)
-            log_step = max(1, stock_total // 20)
+            all_codes = list(grouped.groups.keys())
+            stock_total = len(all_codes)
             evaluate_start = time.time()
-            for pure_code, stock_group_raw in grouped:
-                available_columns = [c for c in ('date', 'open', 'high', 'low', 'close', 'volume', 'turn') if c in stock_group_raw.columns]
-                stock_group = stock_group_raw[available_columns].copy()
-                stock_group['date'] = stock_group['date'].astype(str)
-                stock_group = stock_group.sort_values('date')
-                total_count += 1
-                eval_context = {**screen_context, 'code': str(pure_code)}
-                selected, condition_results, metrics, fail_reason = strategy_conditions.evaluate_stock(
-                    stock_group, runtime_spec, context=eval_context
+            chunk_size = 200
+            for chunk_start in range(0, stock_total, chunk_size):
+                chunk_codes = all_codes[chunk_start:chunk_start + chunk_size]
+                chunk_records = await asyncio.to_thread(
+                    _evaluate_stocks_chunk,
+                    grouped,
+                    chunk_codes,
+                    runtime_spec,
+                    screen_context,
+                    batch.batch_id,
+                    formula.formula_code,
+                    name_map,
                 )
-                records.append(StrategyScreenResult(
-                    batch_id=batch.batch_id,
-                    formula_code=formula.formula_code,
-                    code=str(pure_code)[:6],
-                    name=name_map.get(pure_code),
-                    calc_date=date.today(),
-                    selected=1 if selected else 0,
-                    condition_results=_sanitize_json(condition_results),
-                    metrics=_sanitize_json(metrics),
-                    fail_reason=fail_reason or None,
-                ))
-                if total_count % log_step == 0 or total_count == stock_total:
-                    progress = int(total_count * 100 / stock_total)
-                    await cls.update_batch_progress(
-                        db, batch,
-                        f'步骤3/4：逐股评估 {total_count}/{stock_total}（{progress}%）',
-                    )
+                records.extend(chunk_records)
+                total_count += len(chunk_codes)
+                progress = int(total_count * 100 / stock_total)
+                await cls.update_batch_progress(
+                    db, batch,
+                    f'步骤3/4：逐股评估 {total_count}/{stock_total}（{progress}%）',
+                )
             evaluate_elapsed = time.time() - evaluate_start
             logger.info(
                 f'策略选股评估完成 batch={batch.batch_id} 股票数={total_count} '
