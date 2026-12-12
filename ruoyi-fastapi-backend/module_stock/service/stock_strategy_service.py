@@ -17,6 +17,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 
 from config.database import DataSourceRegistry
 from exceptions.exception import ServiceException
+from module_stock.dao.market_data_dao import MarketDataDao
 from module_stock.dao.stock_pool_dao import StockPoolDao
 from module_stock.dao.stock_strategy_dao import StockStrategyDao
 from module_stock.entity.do.stock_strategy_do import StockStrategyRun, StockStrategyValidation
@@ -443,6 +444,12 @@ class StockStrategyService:
                 'skipped': skipped_universe,
             }
             logger.bind(feeds=len(cerebro.datas), code=code, universe_info=universe_info).info('组合策略行情数据加载完成')
+
+            # 声明了 pool_codes 参数的策略（如 ML 类策略用股票池扩充训练样本）
+            # 在批量回测时自动注入股票池代码；未声明该参数的策略不受影响。
+            declared_params = {name for name, _ in strategy_cls.params._getitems()}
+            if pool_codes and 'pool_codes' in declared_params:
+                strategy_params.setdefault('pool_codes', ','.join(dict.fromkeys(pool_codes)))
 
             cerebro.addstrategy(
                 cls._live_start_strategy(strategy_cls, signal_start_date),

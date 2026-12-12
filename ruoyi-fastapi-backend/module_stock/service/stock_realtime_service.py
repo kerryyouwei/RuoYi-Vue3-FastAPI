@@ -8,6 +8,7 @@ from typing import Any
 import anyio
 
 from exceptions.exception import ServiceException
+from module_stock.dao.market_data_dao import MarketDataDao
 from utils.log_util import logger
 from utils.time_util import TimezoneUtil
 
@@ -50,24 +51,19 @@ class StockRealtimeService:
 
     @classmethod
     async def fetch_realtime(cls, codes: list[str]) -> list[dict[str, Any]]:
-        """
-        直连 TDX 行情服务器批量获取标准化实时行情（不依赖 QUANTAXIS 统一入口与 MongoDB 配置）
-
-        :param codes: 6位股票代码列表
-        :return: 标准化快照列表，每条含 code/price/volume/snapshot_time；全部失败时返回空列表
-        """
+        """直连 TDX 行情服务器批量获取标准化实时行情。"""
         return await anyio.to_thread.run_sync(cls._fetch_realtime_sync, list(codes))
 
     @staticmethod
-    def _fetch_realtime_sync(codes: list[str]) -> list[dict[str, Any]]:
-        """按主备顺序尝试 TDX 行情源，尽量补齐所有标的。"""
+    def _fetch_realtime_rows(codes: list[str]) -> dict[str, dict[str, Any]]:
+        """按主备顺序获取原始实时行情，返回 code 到原始行的映射。"""
         if not codes:
-            return []
+            return {}
         try:
             from QUANTAXIS.QAFetch.QATdx import QA_fetch_get_stock_realtime  # noqa: PLC0415
         except ImportError as exc:
             logger.bind(codes=codes).warning(f'未安装 QUANTAXIS，无法获取实时行情：{exc}')
-            return []
+            return {}
 
         results: dict[str, dict[str, Any]] = {}
         remaining = [str(code).strip() for code in codes if str(code).strip()]
@@ -85,19 +81,30 @@ class StockRealtimeService:
                 logger.bind(host=host, remaining=remaining).warning(f'行情源 {host}:{TDX_PORT} 返回空行情，切换下一源')
                 continue
 
-            rows = frame.reset_index().to_dict(orient='records')
-            for row in rows:
-                record = StockRealtimeService._extract_realtime_quote(row)
-                if record is None:
+            for row in frame.reset_index().to_dict(orient='records'):
+                code = str(row.get('code') or '').strip()
+                if code not in remaining or code in results:
                     continue
-                if record['code'] not in remaining:
+                quote = StockRealtimeService._extract_realtime_quote(row)
+                if quote is None or quote['price'] <= 0:
+                    logger.bind(code=code, host=host).warning('实时价无效，尝试下一行情源')
                     continue
-                if record['price'] <= 0:
-                    logger.bind(code=record['code'], host=host).warning('实时价非正值，视为无效行情')
-                    continue
-                results[record['code']] = record
-            remaining = [code for code in remaining if code not in results]
+                results[code] = row
+                remaining.remove(code)
 
+        return results
+
+    @staticmethod
+    def _fetch_realtime_sync(codes: list[str]) -> list[dict[str, Any]]:
+        """按主备顺序尝试 TDX 行情源，尽量补齐所有标的。"""
+        rows_by_code = StockRealtimeService._fetch_realtime_rows(codes)
+        results: dict[str, dict[str, Any]] = {}
+        for code, row in rows_by_code.items():
+            record = StockRealtimeService._extract_realtime_quote(row)
+            if record is None or record['price'] <= 0:
+                logger.bind(code=code).warning('实时价无效，视为无效行情')
+                continue
+            results[code] = record
         return list(results.values())
 
     @staticmethod
@@ -148,8 +155,7 @@ class StockRealtimeService:
             return {'fetched_count': 0, 'saved_count': 0, 'signals': [], 'message': message}
 
         fallback_date = datetime.now(TimezoneUtil.get_app_timezone()).date().isoformat()
-        saved_count = 0
-        signals: list[dict[str, Any]] = []
+        saved_records: list[dict[str, Any]] = []
         for row in rows:
             record = StockRealtimeService._extract_realtime_record(
                 {**row, 'date': row.get('snapshot_time')}, fallback_date=fallback_date
@@ -178,13 +184,7 @@ class StockRealtimeService:
 
     @staticmethod
     def _extract_realtime_record(row: dict[str, Any], fallback_date: str) -> dict[str, Any] | None:
-        """
-        从实时行情行记录中提取标准化的快照字段
-
-        :param row: 实时行情单条记录
-        :param fallback_date: 行情源缺少日期字段时使用的兜底日期
-        :return: 标准化快照记录，缺少代码或最新价时返回 None
-        """
+        """从实时行情行记录中提取标准化的快照字段。"""
         code = str(row.get('code') or '').strip()
         if not code:
             return None
@@ -271,15 +271,7 @@ class StockRealtimeService:
 
     @staticmethod
     def _evaluate_signal(close: float, ma_value: float, ma_period: int, breakout_ratio: float) -> tuple[str, str]:
-        """
-        按 Jk MA 突破规则评估信号：收盘价高于 MA 的 breakout_ratio 倍买入，低于 MA 卖出，其余持有观望
-
-        :param close: 收盘价
-        :param ma_value: 均线值
-        :param ma_period: 均线周期
-        :param breakout_ratio: 突破阈值
-        :return: (信号方向, 触发原因)
-        """
+        """按 Jk MA 突破规则评估信号。"""
         if close > breakout_ratio * ma_value:
             return '买入', f'收盘价{close:.2f}高于MA{ma_period}({ma_value:.4f})超过{(breakout_ratio - 1) * 100:.0f}%'
         if close < ma_value:
@@ -320,6 +312,7 @@ class StockRealtimeService:
                 return stock_market_store.load_closes_before(code_, end, 100)
 
         closes: dict[str, float] = {}
+
         try:
             for document_date, price in snapshot_loader(code, before_date, limit):
                 if document_date and price is not None:
@@ -341,13 +334,7 @@ class StockRealtimeService:
 
     @staticmethod
     def _first_present(row: dict[str, Any], names: tuple[str, ...]) -> Any:
-        """
-        按候选字段名顺序取第一个存在的值
-
-        :param row: 行情记录
-        :param names: 候选字段名列表
-        :return: 第一个存在的字段值，均不存在时返回 None
-        """
+        """按候选字段名顺序取第一个存在的值。"""
         for name in names:
             if name in row:
                 return row[name]
@@ -355,12 +342,7 @@ class StockRealtimeService:
 
     @staticmethod
     def _clean_float(value: Any) -> float | None:
-        """
-        将任意值安全转换为有限浮点数
-
-        :param value: 原始值
-        :return: 浮点数值，无法转换或非有限值时返回 None
-        """
+        """将任意值安全转换为有限浮点数。"""
         if value is None:
             return None
         try:
@@ -371,13 +353,7 @@ class StockRealtimeService:
 
     @staticmethod
     def _normalize_date(value: Any, fallback_date: str) -> str:
-        """
-        将行情源日期值标准化为 ISO 日期字符串
-
-        :param value: 原始日期值（datetime/date/字符串）
-        :param fallback_date: 无法解析时使用的兜底日期
-        :return: YYYY-MM-DD 格式日期字符串
-        """
+        """将行情源日期值标准化为 ISO 日期字符串。"""
         if value is None:
             return fallback_date
         if isinstance(value, datetime):
