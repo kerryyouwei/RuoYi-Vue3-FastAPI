@@ -1,92 +1,150 @@
-from typing import Any
+import asyncio
+from datetime import date as date_type
 
-import anyio
+from sqlalchemy import func, or_, select
+from sqlalchemy.ext.asyncio import AsyncSession
 
 from common.vo import PageModel
+from config.database import DataSourceRegistry
 from exceptions.exception import ServiceException
+from module_stock.entity.do.stock_market_do import StockListCache
 from module_stock.entity.vo.stock_list_vo import (
     StockListImportResultModel,
     StockListModel,
     StockListQueryModel,
 )
+from utils.log_util import logger
 from utils.page_util import PageUtil
+
+
+def _resolve_bs_code(code: str) -> str:
+    """将6位股票代码转为Baostock代码格式。"""
+    return f'sh.{code}' if code.startswith(('6', '9')) else f'sz.{code}'
 
 
 class StockListService:
     """
-    股票列表服务层
+    股票列表服务层（MySQL stock_list_cache 表）
     """
 
     @classmethod
     async def get_stock_list(cls, query: StockListQueryModel) -> PageModel[StockListModel]:
-        return await anyio.to_thread.run_sync(cls._fetch_stock_list, query)
+        async with DataSourceRegistry.session() as db:
+            return await cls._fetch_stock_list(db, query)
 
     @classmethod
     async def import_stock_list(cls) -> StockListImportResultModel:
-        return await anyio.to_thread.run_sync(cls._import_stock_list)
+        async with DataSourceRegistry.session() as db:
+            return await cls._import_stock_list(db)
 
     @staticmethod
-    def _fetch_stock_list(query: StockListQueryModel) -> PageModel[StockListModel]:
+    async def _fetch_stock_list(db: AsyncSession, query: StockListQueryModel) -> PageModel[StockListModel]:
         try:
-            import QUANTAXIS as QA  # noqa: PLC0415
-        except ImportError as exc:
-            raise ServiceException(message='QUANTAXIS未安装，无法查询股票列表') from exc
-
-        try:
-            records = list(QA.DATABASE.stock_list.find({}, {'_id': 0}).sort('code', 1))
+            stmt = select(StockListCache)
+            if query.code:
+                stmt = stmt.where(or_(
+                    StockListCache.pure_code.like(f'%{query.code}%'),
+                    StockListCache.code.like(f'%{query.code}%'),
+                ))
+            if query.name:
+                stmt = stmt.where(StockListCache.name.like(f'%{query.name}%'))
+            if query.sse:
+                stmt = stmt.where(func.lower(StockListCache.sse) == query.sse.lower())
+            stmt = stmt.order_by(StockListCache.pure_code)
+            rows = list((await db.execute(stmt)).scalars().all())
         except Exception as exc:
-            raise ServiceException(message='MongoDB股票列表查询失败') from exc
+            raise ServiceException(message='MySQL股票列表查询失败') from exc
 
-        if not records:
+        if not rows:
             raise ServiceException(message='未查询到股票列表数据，请先获取数据')
 
-        stock_list = []
-        for record in records:
-            model = StockListService._build_stock_list_model(record)
-            if model and StockListService._matches_query(model, query):
-                stock_list.append(model)
-
+        stock_list = [StockListService._build_stock_list_model(row) for row in rows]
         if not stock_list:
             raise ServiceException(message='未查询到符合条件的股票列表数据')
 
         return PageUtil.get_page_obj(stock_list, query.page_num, query.page_size)
 
     @staticmethod
-    def _import_stock_list() -> StockListImportResultModel:
+    async def _import_stock_list(db: AsyncSession) -> StockListImportResultModel:
         try:
-            import QUANTAXIS as QA  # noqa: PLC0415
-            from pymongo import UpdateOne  # noqa: PLC0415
+            import baostock as bs  # noqa: PLC0415
         except ImportError as exc:
-            raise ServiceException(message='QUANTAXIS或pymongo未安装，无法导入股票列表') from exc
+            raise ServiceException(message='baostock未安装，无法导入股票列表') from exc
+
+        from module_stock.service.baostock_data_service import _ensure_login  # noqa: PLC0415
+
+        def _query():
+            rs = bs.query_stock_basic()
+            rows = []
+            while rs.error_code == '0' and rs.next():
+                rows.append(rs.get_row_data())
+            return rows, list(rs.fields)
 
         try:
-            frame = QA.QA_fetch_get_stock_list(package='baostock')
+            await _ensure_login()
+            rows, fields = await asyncio.to_thread(_query)
         except Exception as exc:
-            raise ServiceException(message='从Baostock获取股票列表失败') from exc
+            raise ServiceException(message=f'从Baostock获取股票列表失败：{exc}') from exc
 
-        if frame is None or frame.empty:
+        if not rows:
             raise ServiceException(message='未从Baostock获取到股票列表数据')
 
+        field_index = {field: idx for idx, field in enumerate(fields)}
+
+        def _field(row: list[str], name: str) -> str:
+            idx = field_index.get(name)
+            return str(row[idx]).strip() if idx is not None and idx < len(row) else ''
+
         try:
-            frame = StockListService._normalize_stock_frame(frame)
-            records = QA.QA_util_to_json_from_pandas(frame.reset_index(drop=True))
-            collection = QA.DATABASE.stock_list
-            collection.create_index([('code', 1)])
-            operations = [
-                UpdateOne({'code': record['code']}, {'$set': record}, upsert=True)
-                for record in records
-            ]
-            result = collection.bulk_write(operations, ordered=False) if operations else None
+            inserted_count = 0
+            updated_count = 0
+            for row in rows:
+                bs_code = _field(row, 'code')
+                pure_code = bs_code.split('.')[-1]
+                if not pure_code or len(pure_code) != 6:
+                    continue
+                sse = bs_code.split('.')[0] if '.' in bs_code else _resolve_bs_code(pure_code).split('.')[0]
+                ipo_text = _field(row, 'ipoDate')
+                out_text = _field(row, 'outDate')
+                status = _field(row, 'status') or '1'
+
+                existing = await db.execute(
+                    select(StockListCache).where(StockListCache.pure_code == pure_code)
+                )
+                cache_row = existing.scalars().first()
+                if cache_row is None:
+                    cache_row = StockListCache(
+                        code=bs_code,
+                        pure_code=pure_code,
+                        name=_field(row, 'code_name') or None,
+                        sse=sse or 'sz',
+                        ipo_date=date_type.fromisoformat(ipo_text[:10]) if ipo_text else None,
+                        out_date=date_type.fromisoformat(out_text[:10]) if out_text else None,
+                        status='0' if status in {'0', '0.0'} else '1',
+                    )
+                    db.add(cache_row)
+                    inserted_count += 1
+                else:
+                    cache_row.code = bs_code
+                    cache_row.name = _field(row, 'code_name') or cache_row.name
+                    cache_row.sse = sse or cache_row.sse
+                    if ipo_text:
+                        cache_row.ipo_date = date_type.fromisoformat(ipo_text[:10])
+                    if out_text:
+                        cache_row.out_date = date_type.fromisoformat(out_text[:10])
+                    cache_row.status = '0' if status in {'0', '0.0'} else '1'
+                    updated_count += 1
+            await db.commit()
         except ServiceException:
             raise
         except Exception as exc:
-            raise ServiceException(message='股票列表写入MongoDB失败') from exc
+            await db.rollback()
+            logger.exception('股票列表写入MySQL失败')
+            raise ServiceException(message='股票列表写入MySQL失败') from exc
 
-        inserted_count = result.upserted_count if result else 0
-        updated_count = result.modified_count if result else 0
-        fetched_count = len(records)
+        fetched_count = len(rows)
         message = (
-            f'A股股票列表导入MongoDB完成，共获取{fetched_count}条，'
+            f'A股股票列表导入MySQL完成，共获取{fetched_count}条，'
             f'新增{inserted_count}条，更新{updated_count}条'
         )
         return StockListImportResultModel(
@@ -97,95 +155,12 @@ class StockListService:
         )
 
     @staticmethod
-    def _normalize_stock_frame(frame: Any) -> Any:
-        rename_map = {
-            'code_name': 'name',
-            'stock_name': 'name',
-            'ipo_date': 'ipoDate',
-            'out_date': 'outDate',
-        }
-        renames = {
-            source: target
-            for source, target in rename_map.items()
-            if source in frame.columns and target not in frame.columns
-        }
-        frame = frame.rename(columns=renames)
-        if 'code' not in frame.columns:
-            raise ServiceException(message='Baostock返回数据缺少code字段')
-
-        frame = frame.copy()
-        frame['code'] = frame['code'].astype(str)
-        return frame
-
-    @staticmethod
-    def _matches_query(model: StockListModel, query: StockListQueryModel) -> bool:
-        if query.code and query.code.lower() not in model.code.lower():
-            return False
-        if query.name and query.name.lower() not in model.name.lower():
-            return False
-        return not (query.sse and model.sse.lower() != query.sse.lower())
-
-    @staticmethod
-    def _clean_text(value: Any) -> str:
-        if value is None:
-            return ''
-        text = str(value).strip()
-        if text.lower() in {'', 'nan', 'none', 'nat'}:
-            return ''
-        return text
-
-    @staticmethod
-    def _clean_optional_text(value: Any) -> str | None:
-        text = StockListService._clean_text(value)
-        return text or None
-
-    @staticmethod
-    def _clean_optional_date(value: Any) -> str | None:
-        text = StockListService._clean_text(value)
-        return text[:10] if text else None
-
-    @staticmethod
-    def _build_stock_list_model(record: dict[str, Any]) -> StockListModel | None:
-        code = StockListService._clean_text(record.get('code'))
-        if not code:
-            return None
-
-        name = (
-            StockListService._clean_text(record.get('name'))
-            or StockListService._clean_text(record.get('code_name'))
-            or StockListService._clean_text(record.get('stock_name'))
-        )
-        sse = (
-            StockListService._clean_text(record.get('sse'))
-            or StockListService._clean_text(record.get('market'))
-            or StockListService._clean_text(record.get('exchange'))
-        ).lower()
-        status = StockListService._clean_text(record.get('status'))
-        if status in {'1', '1.0'}:
-            status = '1'
-        elif status in {'0', '0.0'}:
-            status = '0'
-        if not status:
-            status = '1'
-
+    def _build_stock_list_model(record: StockListCache) -> StockListModel:
         return StockListModel(
-            code=code,
-            name=name,
-            sse=sse,
-            ipo_date=(
-                StockListService._clean_optional_date(record.get('ipoDate'))
-                or StockListService._clean_optional_date(record.get('ipo_date'))
-            ),
-            out_date=(
-                StockListService._clean_optional_date(record.get('outDate'))
-                or StockListService._clean_optional_date(record.get('out_date'))
-            ),
-            status=status,
+            code=record.pure_code,
+            name=record.name or '',
+            sse=record.sse,
+            ipo_date=record.ipo_date.isoformat() if record.ipo_date else None,
+            out_date=record.out_date.isoformat() if record.out_date else None,
+            status=record.status,
         )
-
-
-
-
-
-
-

@@ -1,112 +1,159 @@
+import asyncio
 from datetime import date as date_type
-from typing import Any
+from typing import TYPE_CHECKING
 
-import anyio
+from sqlalchemy import select
+from sqlalchemy.ext.asyncio import AsyncSession
 
 from common.vo import PageModel
+from config.database import DataSourceRegistry
 from exceptions.exception import ServiceException
+from module_stock.dao.multi_factor_cache_dao import MultiFactorCacheDao
+from module_stock.entity.do.multi_factor_do import MultiFactorKlineCache
 from module_stock.entity.vo.stock_day_vo import (
     StockDayImportModel,
     StockDayImportResultModel,
     StockDayModel,
     StockDayQueryModel,
 )
+from utils.log_util import logger
 from utils.page_util import PageUtil
+
+if TYPE_CHECKING:
+    import pandas as pd
+
+# Baostock调用超时(秒)
+_BS_CALL_TIMEOUT_SECONDS = 120
+
+
+def _resolve_bs_code(code: str) -> str:
+    """将6位股票代码转为Baostock代码格式。"""
+    return f'sh.{code}' if code.startswith(('6', '9')) else f'sz.{code}'
 
 
 class StockDayService:
     """
-    股票日线数据服务层
+    股票日线数据服务层（MySQL multi_factor_kline_cache 表）
     """
 
     @classmethod
     async def get_stock_day_list(cls, query: StockDayQueryModel) -> PageModel[StockDayModel]:
-        return await anyio.to_thread.run_sync(cls._fetch_stock_day_list, query)
+        async with DataSourceRegistry.session() as db:
+            return await cls._fetch_stock_day_list(db, query)
 
     @classmethod
     async def import_stock_day_data(cls, query: StockDayImportModel) -> StockDayImportResultModel:
-        return await anyio.to_thread.run_sync(cls._import_stock_day_data, query)
+        async with DataSourceRegistry.session() as db:
+            return await cls._import_stock_day_data(db, query)
 
     @staticmethod
-    def _fetch_stock_day_list(query: StockDayQueryModel) -> PageModel[StockDayModel]:
-        try:
-            import QUANTAXIS as QA  # noqa: PLC0415
-        except ImportError as exc:
-            raise ServiceException(message='QUANTAXIS未安装，无法查询股票日线数据') from exc
-
+    async def _fetch_stock_day_list(db: AsyncSession, query: StockDayQueryModel) -> PageModel[StockDayModel]:
         start = query.start.isoformat()
         end = query.end.isoformat()
 
         try:
-            data = QA.QA_fetch_stock_day_adv(query.code, start, end)
+            stmt = (
+                select(MultiFactorKlineCache)
+                .where(
+                    MultiFactorKlineCache.pure_code == query.code,
+                    MultiFactorKlineCache.trade_date >= query.start,
+                    MultiFactorKlineCache.trade_date <= query.end,
+                )
+                .order_by(MultiFactorKlineCache.trade_date)
+            )
+            rows = list((await db.execute(stmt)).scalars().all())
         except Exception as exc:
-            raise ServiceException(message='MongoDB股票日线数据查询失败') from exc
+            raise ServiceException(message='MySQL股票日线数据查询失败') from exc
 
-        if data is None or data.data.empty:
-            raise ServiceException(message=f'未查询到股票{query.code}在{start}至{end}的日线数据')
+        if not rows:
+            raise ServiceException(
+                message=f'未查询到股票{query.code}在{start}至{end}的日线数据，请先导入数据或运行策略选股回补K线缓存'
+            )
 
-        frame = data.data.reset_index()
-        if 'volume' not in frame.columns and 'vol' in frame.columns:
-            frame = frame.rename(columns={'vol': 'volume'})
-
-        required_columns = {'date', 'code', 'open', 'high', 'low', 'close', 'volume', 'amount'}
-        missing_columns = required_columns.difference(frame.columns)
-        if missing_columns:
-            missing_text = '、'.join(sorted(missing_columns))
-            raise ServiceException(message=f'MongoDB股票日线数据缺少字段：{missing_text}')
-
-        stock_day_list = [StockDayService._build_stock_day_model(record) for record in frame.to_dict(orient='records')]
+        stock_day_list = [StockDayService._build_stock_day_model(row) for row in rows]
         return PageUtil.get_page_obj(stock_day_list, query.page_num, query.page_size)
 
     @staticmethod
-    def _import_stock_day_data(query: StockDayImportModel) -> StockDayImportResultModel:
-        try:
-            import QUANTAXIS as QA  # noqa: PLC0415
-            from pymongo import UpdateOne  # noqa: PLC0415
-        except ImportError as exc:
-            raise ServiceException(message='QUANTAXIS或pymongo未安装，无法导入股票日线数据') from exc
+    async def _import_stock_day_data(db: AsyncSession, query: StockDayImportModel) -> StockDayImportResultModel:
+        # 复用策略选股的Baostock数据服务，避免重复实现登录/查询/数值清洗
+        from module_stock.service.baostock_data_service import (  # noqa: PLC0415
+            _bs_query_to_df,
+            _ensure_login,
+            _to_decimal,
+        )
 
         start = query.start.isoformat()
         end = query.end.isoformat()
+        bs_code = _resolve_bs_code(query.code)
 
         try:
-            data_frame = QA.QA_fetch_get_stock_day('baostock', query.code, start, end, if_fq='01')
+            import baostock as bs  # noqa: PLC0415
+        except ImportError as exc:
+            raise ServiceException(message='baostock未安装，无法导入股票日线数据') from exc
+
+        def _query() -> 'pd.DataFrame':
+            rs = bs.query_history_k_data_plus(
+                bs_code,
+                'date,code,open,high,low,close,volume,amount',
+                start_date=start,
+                end_date=end,
+                frequency='d',
+                adjustflag='2',
+            )
+            return _bs_query_to_df(rs)
+
+        try:
+            await _ensure_login()
+            data_frame = await asyncio.wait_for(asyncio.to_thread(_query), timeout=_BS_CALL_TIMEOUT_SECONDS)
+        except asyncio.TimeoutError as exc:
+            raise ServiceException(message=f'从Baostock获取股票{query.code}日线数据超时') from exc
         except Exception as exc:
             raise ServiceException(message=f'从Baostock获取股票{query.code}日线数据失败') from exc
 
-        if data_frame is None or data_frame.empty:
+        if data_frame is None or getattr(data_frame, 'empty', True):
             raise ServiceException(message=f'未从Baostock获取到股票{query.code}在{start}至{end}的数据')
 
-        mongo_frame = data_frame.copy()
-        if 'volume' in mongo_frame.columns:
-            mongo_frame = mongo_frame.rename(columns={'volume': 'vol'})
-        if 'code' not in mongo_frame.columns or 'date' not in mongo_frame.columns:
-            raise ServiceException(message='Baostock返回数据缺少code或date字段')
+        records: list[MultiFactorKlineCache] = []
+        for _, row in data_frame.iterrows():
+            if not row.get('date'):
+                continue
+            records.append(MultiFactorKlineCache(
+                code=bs_code,
+                pure_code=query.code,
+                trade_date=date_type.fromisoformat(str(row['date'])[:10]),
+                open=_to_decimal(row.get('open')),
+                high=_to_decimal(row.get('high')),
+                low=_to_decimal(row.get('low')),
+                close=_to_decimal(row.get('close')),
+                volume=_to_decimal(row.get('volume')),
+                amount=_to_decimal(row.get('amount')),
+            ))
 
-        mongo_frame['code'] = mongo_frame['code'].astype(str)
-        mongo_frame['date'] = mongo_frame['date'].astype(str)
+        if not records:
+            raise ServiceException(message=f'未从Baostock获取到股票{query.code}在{start}至{end}的有效数据')
 
+        # 统计新增/更新数量：写入前先查已有日期
         try:
-            records = QA.QA_util_to_json_from_pandas(mongo_frame.reset_index(drop=True))
-            collection = QA.DATABASE.stock_day
-            collection.create_index([('code', 1), ('date_stamp', 1)])
-            operations = [
-                UpdateOne(
-                    {'code': record['code'], 'date_stamp': record['date_stamp']},
-                    {'$set': record},
-                    upsert=True,
+            existing_rows = await db.execute(
+                select(MultiFactorKlineCache.trade_date).where(
+                    MultiFactorKlineCache.code == bs_code,
+                    MultiFactorKlineCache.trade_date >= query.start,
+                    MultiFactorKlineCache.trade_date <= query.end,
                 )
-                for record in records
-            ]
-            result = collection.bulk_write(operations, ordered=False) if operations else None
+            )
+            existing_dates = set(existing_rows.scalars().all())
+            inserted_count = sum(1 for record in records if record.trade_date not in existing_dates)
+            updated_count = len(records) - inserted_count
+            await MultiFactorCacheDao.upsert_kline(db, records)
+            await db.commit()
         except Exception as exc:
-            raise ServiceException(message='股票日线数据写入MongoDB失败') from exc
+            await db.rollback()
+            logger.exception('股票日线数据写入MySQL失败')
+            raise ServiceException(message='股票日线数据写入MySQL失败') from exc
 
-        inserted_count = result.upserted_count if result else 0
-        updated_count = result.modified_count if result else 0
         fetched_count = len(records)
         message = (
-            f'股票{query.code}从{start}至{end}的数据导入MongoDB完成，'
+            f'股票{query.code}从{start}至{end}的数据导入MySQL完成，'
             f'共获取{fetched_count}条，新增{inserted_count}条，更新{updated_count}条'
         )
         return StockDayImportResultModel(
@@ -120,20 +167,14 @@ class StockDayService:
         )
 
     @staticmethod
-    def _build_stock_day_model(record: dict[str, Any]) -> StockDayModel:
-        record_date = record['date']
-        if hasattr(record_date, 'date'):
-            record_date = record_date.date()
-        elif not isinstance(record_date, date_type):
-            record_date = date_type.fromisoformat(str(record_date)[:10])
-
+    def _build_stock_day_model(record: MultiFactorKlineCache) -> StockDayModel:
         return StockDayModel(
-            date=record_date,
-            code=str(record['code']),
-            open=float(record['open']),
-            high=float(record['high']),
-            low=float(record['low']),
-            close=float(record['close']),
-            volume=float(record['volume']),
-            amount=float(record['amount']),
+            date=record.trade_date,
+            code=str(record.pure_code),
+            open=float(record.open or 0),
+            high=float(record.high or 0),
+            low=float(record.low or 0),
+            close=float(record.close or 0),
+            volume=float(record.volume or 0),
+            amount=float(record.amount or 0),
         )

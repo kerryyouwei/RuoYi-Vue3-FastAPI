@@ -1,7 +1,8 @@
 """收盘后实时行情采集与 Jk MA5 突破信号分析服务。"""
 
 import math
-from datetime import date as date_type, datetime, timedelta
+from datetime import date as date_type
+from datetime import datetime, timedelta
 from typing import Any
 
 import anyio
@@ -22,7 +23,7 @@ class StockRealtimeService:
     """
     股票实时行情采集与 MA5 突破信号服务
 
-    每个交易日收盘后调用 QUANTAXIS 实时接口采集行情快照并写入 MongoDB（stock_realtime 集合），
+    每个交易日收盘后直连 TDX 行情服务器采集行情快照并写入 MySQL（stock_realtime_snapshot 表），
     再结合历史日线计算 MA 均线，按 Jk 突破规则生成交易信号并以日志方式打印。
     """
 
@@ -35,7 +36,7 @@ class StockRealtimeService:
         breakout_ratio: float = 1.01,
     ) -> dict[str, Any]:
         """
-        采集实时行情、写入MongoDB并分析MA突破信号（阻塞逻辑在线程池中执行）
+        采集实时行情、写入MySQL并分析MA突破信号（阻塞逻辑在线程池中执行）
 
         :param codes: 股票代码列表，如 ['000001']
         :param package: QUANTAXIS 实时行情数据源，默认 tdx
@@ -134,44 +135,35 @@ class StockRealtimeService:
     def _collect_and_signal(
         codes: list[str], package: str, ma_period: int, breakout_ratio: float
     ) -> dict[str, Any]:
-        try:
-            import QUANTAXIS as QA  # noqa: PLC0415
-            from pymongo import UpdateOne  # noqa: PLC0415
-        except ImportError as exc:
-            raise ServiceException(message='QUANTAXIS或pymongo未安装，无法采集股票实时行情') from exc
+        """采集实时行情（直连TDX）、写入MySQL快照表并分析MA突破信号（在线程池中执行）。"""
+        from module_stock.dao import stock_market_store
 
         if not codes:
             raise ServiceException(message='实时行情采集标的列表为空')
 
-        try:
-            frame = QA.QA_fetch_get_stock_realtime(package=package, code=codes)
-        except Exception as exc:
-            raise ServiceException(message=f'获取股票实时行情失败：{exc}') from exc
-
-        if frame is None or frame.empty:
+        rows = StockRealtimeService._fetch_realtime_sync(list(codes))
+        if not rows:
             message = f'未获取到股票{codes}的实时行情，可能是非交易日或行情源不可用'
             logger.bind(codes=codes, package=package).warning(message)
             return {'fetched_count': 0, 'saved_count': 0, 'signals': [], 'message': message}
-
-        rows = frame.reset_index().to_dict(orient='records')
-        collection = QA.DATABASE.stock_realtime
-        collection.create_index([('code', 1), ('date', 1)], unique=True)
 
         fallback_date = datetime.now(TimezoneUtil.get_app_timezone()).date().isoformat()
         saved_count = 0
         signals: list[dict[str, Any]] = []
         for row in rows:
-            record = StockRealtimeService._extract_realtime_record(row, fallback_date=fallback_date)
+            record = StockRealtimeService._extract_realtime_record(
+                {**row, 'date': row.get('snapshot_time')}, fallback_date=fallback_date
+            )
             if record is None:
                 logger.bind(package=package).warning(f'实时行情记录缺少代码或最新价字段，已跳过：{row}')
                 continue
             try:
-                StockRealtimeService._upsert_realtime_record(collection, UpdateOne, record)
+                stock_market_store.upsert_realtime_record(record)
                 saved_count += 1
             except Exception as exc:
-                logger.bind(code=record['code']).error(f'股票{record["code"]}实时行情写入MongoDB失败：{exc}')
+                logger.bind(code=record['code']).error(f'股票{record["code"]}实时行情写入MySQL失败：{exc}')
                 continue
-            signal = StockRealtimeService._analyze_signal(QA, collection, record, ma_period, breakout_ratio)
+            signal = StockRealtimeService._analyze_signal(record, ma_period, breakout_ratio)
             if signal is not None:
                 signals.append(signal)
 
@@ -228,46 +220,31 @@ class StockRealtimeService:
         return record
 
     @staticmethod
-    def _upsert_realtime_record(collection: Any, update_one: Any, record: dict[str, Any]) -> None:
-        """
-        按（code, date）将实时行情快照 upsert 到 stock_realtime 集合
-
-        :param collection: MongoDB stock_realtime 集合
-        :param update_one: pymongo UpdateOne 类
-        :param record: 标准化快照记录
-        :return: None
-        """
-        operations = [
-            update_one(
-                {'code': record['code'], 'date': record['date']},
-                {'$set': record},
-                upsert=True,
-            )
-        ]
-        collection.bulk_write(operations, ordered=False)
-
-    @staticmethod
     def _analyze_signal(
-        qa_module: Any,
-        collection: Any,
         record: dict[str, Any],
         ma_period: int,
         breakout_ratio: float,
+        snapshot_loader=None,
+        kline_loader=None,
     ) -> dict[str, Any] | None:
         """
         结合历史收盘价与实时收盘价计算均线并评估 Jk 突破信号
 
-        :param qa_module: QUANTAXIS 模块（用于读取历史日线）
-        :param collection: MongoDB stock_realtime 集合（历史快照兜底）
-        :param record: 当日标准化快照记录
+        :param record: 当日标准化快照记录（code/date/price）
         :param ma_period: 均线周期
         :param breakout_ratio: 突破阈值
+        :param snapshot_loader: 实时快照历史加载器（测试注入用），默认读MySQL快照表
+        :param kline_loader: 日线历史加载器（测试注入用），默认读MySQL K线缓存表
         :return: 信号记录，历史数据不足时返回 None
         """
         code = record['code']
         close = float(record['price'])
         history = StockRealtimeService._load_history_closes(
-            qa_module, collection, code, before_date=record['date'], limit=ma_period - 1
+            code,
+            before_date=record['date'],
+            limit=ma_period - 1,
+            snapshot_loader=snapshot_loader,
+            kline_loader=kline_loader,
         )
         if len(history) < ma_period - 1:
             logger.bind(code=code, date=record['date']).warning(
@@ -311,52 +288,54 @@ class StockRealtimeService:
 
     @staticmethod
     def _load_history_closes(
-        qa_module: Any, collection: Any, code: str, *, before_date: str, limit: int
+        code: str,
+        *,
+        before_date: str,
+        limit: int,
+        snapshot_loader=None,
+        kline_loader=None,
     ) -> list[tuple[str, float]]:
         """
         加载指定日期之前最近的N个交易日收盘价
 
-        stock_day 日线数据优先，stock_realtime 已采集的历史快照作为日线缺失时的兜底。
+        MySQL K线缓存(multi_factor_kline_cache)优先，stock_realtime_snapshot 已采集的历史快照作为日线缺失时的兜底。
 
-        :param qa_module: QUANTAXIS 模块（用于读取历史日线）
-        :param collection: MongoDB stock_realtime 集合
         :param code: 股票代码
-        :param before_date: 截止日期（不含），快照日期
+        :param before_date: 截止日期（不含）
         :param limit: 最多返回的收盘价个数
+        :param snapshot_loader: 实时快照历史加载器（测试注入用）
+        :param kline_loader: 日线历史加载器（测试注入用）
         :return: 按日期升序排列的 (日期, 收盘价) 列表
         """
+        if snapshot_loader is None:
+            def snapshot_loader(code_: str, before: str, limit_: int) -> list[tuple[str, float]]:
+                from module_stock.dao import stock_market_store
+
+                return stock_market_store.load_realtime_prices_before(code_, before, limit_)
+
+        if kline_loader is None:
+            def kline_loader(code_: str, start: str, end: str) -> list[tuple[str, float]]:
+                from module_stock.dao import stock_market_store
+
+                return stock_market_store.load_closes_before(code_, end, 100)
+
         closes: dict[str, float] = {}
         try:
-            cursor = (
-                collection.find(
-                    {'code': code, 'date': {'$lt': before_date, '$ne': None}},
-                    {'_id': 0, 'date': 1, 'price': 1},
-                )
-                .sort('date', -1)
-                .limit(limit)
-            )
-            for document in cursor:
-                document_date = str(document.get('date') or '')[:10]
-                price = StockRealtimeService._clean_float(document.get('price'))
+            for document_date, price in snapshot_loader(code, before_date, limit):
                 if document_date and price is not None:
                     closes[document_date] = price
         except Exception as exc:
-            logger.bind(code=code).warning(f'股票{code}读取stock_realtime历史快照失败：{exc}')
+            logger.bind(code=code).warning(f'股票{code}读取实时快照历史失败：{exc}')
 
         try:
             snapshot_date = date_type.fromisoformat(before_date)
             start_date = (snapshot_date - timedelta(days=60)).isoformat()
             end_date = (snapshot_date - timedelta(days=1)).isoformat()
-            data = qa_module.QA_fetch_stock_day_adv(code, start_date, end_date)
-            if data is not None and not data.data.empty:
-                frame = data.data.reset_index()
-                for _, row in frame.iterrows():
-                    row_date = str(row['date'])[:10]
-                    row_close = StockRealtimeService._clean_float(row['close'])
-                    if row_date and row_close is not None:
-                        closes[row_date] = row_close  # 日线数据优先，覆盖实时快照兜底值
+            for row_date, row_close in kline_loader(code, start_date, end_date):
+                if row_date and row_close is not None:
+                    closes[row_date] = row_close  # 日线数据优先，覆盖实时快照兜底值
         except Exception as exc:
-            logger.bind(code=code).warning(f'股票{code}读取stock_day日线数据失败：{exc}')
+            logger.bind(code=code).warning(f'股票{code}读取MySQL日线数据失败：{exc}')
 
         return sorted(closes.items())[-limit:]
 

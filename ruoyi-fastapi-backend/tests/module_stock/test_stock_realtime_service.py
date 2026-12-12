@@ -1,38 +1,33 @@
+import math
+
 import pandas as pd
 
 from module_stock.service.stock_realtime_service import StockRealtimeService
 
 
-class _FakeCollection:
-    """模拟pymongo集合：按date排序返回预置快照文档。"""
+def _snapshot_loader(docs):
+    """构造实时快照历史加载器：返回(日期, 价格)列表。"""
 
-    def __init__(self, docs):
-        self._docs = list(docs)
+    def _load(code, before_date, limit):
+        return [(doc['date'], doc['price']) for doc in docs if doc['date'] < before_date][-limit:]
 
-    def find(self, query, projection):
-        return self
-
-    def sort(self, field, direction):
-        self._docs = sorted(self._docs, key=lambda doc: doc['date'], reverse=direction == -1)
-        return self
-
-    def limit(self, count):
-        return self._docs[:count]
+    return _load
 
 
-class _FakeAdvData:
-    def __init__(self, frame):
-        self.data = frame
+def _kline_loader(frame):
+    """构造日线历史加载器：返回(日期, 收盘价)列表。"""
 
+    def _load(code, start, end):
+        if frame is None:
+            return []
+        result = []
+        for _, row in frame.iterrows():
+            close = float(row['close'])
+            if math.isfinite(close):
+                result.append((str(row['date'])[:10], close))
+        return result
 
-class _FakeQA:
-    """模拟QUANTAXIS：返回预置日线DataFrame或None。"""
-
-    def __init__(self, frame):
-        self._frame = frame
-
-    def QA_fetch_stock_day_adv(self, code, start, end):
-        return None if self._frame is None else _FakeAdvData(self._frame)
+    return _load
 
 
 def test_extract_record_normalizes_vol_and_date():
@@ -86,7 +81,9 @@ def test_analyze_signal_combines_daily_history_with_realtime_close():
     )
     record = {'code': '000001', 'date': '2026-09-25', 'price': 10.2}
 
-    signal = StockRealtimeService._analyze_signal(_FakeQA(frame), _FakeCollection([]), record, 5, 1.01)
+    signal = StockRealtimeService._analyze_signal(
+        record, 5, 1.01, snapshot_loader=_snapshot_loader([]), kline_loader=_kline_loader(frame)
+    )
 
     assert signal is not None
     assert signal['signal'] == '买入'
@@ -97,7 +94,9 @@ def test_analyze_signal_skips_without_enough_history():
     frame = pd.DataFrame({'date': ['2026-09-24'], 'close': [10.0]})
     record = {'code': '000001', 'date': '2026-09-25', 'price': 10.2}
 
-    signal = StockRealtimeService._analyze_signal(_FakeQA(frame), _FakeCollection([]), record, 5, 1.01)
+    signal = StockRealtimeService._analyze_signal(
+        record, 5, 1.01, snapshot_loader=_snapshot_loader([]), kline_loader=_kline_loader(frame)
+    )
 
     assert signal is None
 
@@ -111,7 +110,11 @@ def test_history_uses_realtime_snapshots_as_fallback():
     ]
 
     history = StockRealtimeService._load_history_closes(
-        _FakeQA(None), _FakeCollection(docs), '000001', before_date='2026-09-25', limit=4
+        '000001',
+        before_date='2026-09-25',
+        limit=4,
+        snapshot_loader=_snapshot_loader(docs),
+        kline_loader=_kline_loader(None),
     )
 
     assert history == [
@@ -127,7 +130,11 @@ def test_history_prefers_stock_day_over_realtime_snapshot():
     frame = pd.DataFrame({'date': ['2026-09-24'], 'close': [10.0]})
 
     history = StockRealtimeService._load_history_closes(
-        _FakeQA(frame), _FakeCollection(docs), '000001', before_date='2026-09-25', limit=4
+        '000001',
+        before_date='2026-09-25',
+        limit=4,
+        snapshot_loader=_snapshot_loader(docs),
+        kline_loader=_kline_loader(frame),
     )
 
     assert history == [('2026-09-24', 10.0)]
@@ -138,8 +145,11 @@ def test_history_ignores_invalid_prices():
     frame = pd.DataFrame({'date': ['2026-09-23'], 'close': [float('nan')]})
 
     history = StockRealtimeService._load_history_closes(
-        _FakeQA(frame), _FakeCollection(docs), '000001', before_date='2026-09-25', limit=4
+        '000001',
+        before_date='2026-09-25',
+        limit=4,
+        snapshot_loader=_snapshot_loader(docs),
+        kline_loader=_kline_loader(frame),
     )
 
     assert history == []
-
