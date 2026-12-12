@@ -12,6 +12,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from config.database import DataSourceRegistry
 from config.env import FeishuNotifyConfig
 from exceptions.exception import ServiceException
+from module_stock.dao.market_data_dao import MarketDataDao
 from module_stock.dao.stock_paper_dao import StockPaperDao
 from module_stock.dao.stock_pool_dao import StockPoolDao
 from module_stock.dao.stock_scan_dao import StockScanDao

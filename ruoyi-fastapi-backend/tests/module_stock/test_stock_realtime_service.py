@@ -50,7 +50,7 @@ def test_extract_record_normalizes_vol_and_date():
     assert 'high' not in record  # 缺省字段不写入
 
 
-def test_extract_record_falls_back_to_close_and_fallback_date():
+def test_extract_record_falls_back_to_close_and_fallback_date() -> None:
     row = {'code': '000001', 'close': 9.9}
     record = StockRealtimeService._extract_realtime_record(row, fallback_date='2026-09-27')
 
@@ -59,12 +59,12 @@ def test_extract_record_falls_back_to_close_and_fallback_date():
     assert record['date'] == '2026-09-27'
 
 
-def test_extract_record_returns_none_without_code_or_price():
+def test_extract_record_returns_none_without_code_or_price() -> None:
     assert StockRealtimeService._extract_realtime_record({'price': 1.0}, fallback_date='2026-09-27') is None
     assert StockRealtimeService._extract_realtime_record({'code': '000001'}, fallback_date='2026-09-27') is None
 
 
-def test_evaluate_signal_rules():
+def test_evaluate_signal_rules() -> None:
     # MA=10.0，突破阈值1.01：只有严格高于10.1才触发买入
     assert StockRealtimeService._evaluate_signal(10.2, 10.0, 5, 1.01)[0] == '买入'
     assert StockRealtimeService._evaluate_signal(10.1, 10.0, 5, 1.01)[0] == '持有'
@@ -72,12 +72,11 @@ def test_evaluate_signal_rules():
     assert StockRealtimeService._evaluate_signal(9.9, 10.0, 5, 1.01)[0] == '卖出'
 
 
-def test_analyze_signal_combines_daily_history_with_realtime_close():
-    frame = pd.DataFrame(
-        {
-            'date': ['2026-09-21', '2026-09-22', '2026-09-23', '2026-09-24'],
-            'close': [10.0, 10.0, 10.0, 10.0],
-        }
+def test_analyze_signal_combines_daily_history_with_realtime_close(patch_history) -> None:
+    _, daily_rows = patch_history
+    daily_rows.extend(
+        {'date': date_value, 'close': 10.0}
+        for date_value in ('2026-09-21', '2026-09-22', '2026-09-23', '2026-09-24')
     )
     record = {'code': '000001', 'date': '2026-09-25', 'price': 10.2}
 
@@ -90,8 +89,9 @@ def test_analyze_signal_combines_daily_history_with_realtime_close():
     assert signal['ma'] == 10.04  # (10.0 * 4 + 10.2) / 5
 
 
-def test_analyze_signal_skips_without_enough_history():
-    frame = pd.DataFrame({'date': ['2026-09-24'], 'close': [10.0]})
+def test_analyze_signal_skips_without_enough_history(patch_history) -> None:
+    _, daily_rows = patch_history
+    daily_rows.append({'date': '2026-09-24', 'close': 10.0})
     record = {'code': '000001', 'date': '2026-09-25', 'price': 10.2}
 
     signal = StockRealtimeService._analyze_signal(
@@ -101,13 +101,14 @@ def test_analyze_signal_skips_without_enough_history():
     assert signal is None
 
 
-def test_history_uses_realtime_snapshots_as_fallback():
-    docs = [
-        {'date': '2026-09-24', 'price': 10.0},
-        {'date': '2026-09-23', 'price': 10.0},
-        {'date': '2026-09-22', 'price': 10.0},
-        {'date': '2026-09-21', 'price': 10.0},
-    ]
+def test_history_uses_realtime_snapshots_as_fallback(patch_history) -> None:
+    realtime_rows, _ = patch_history
+    realtime_rows.extend([
+        ('2026-09-24', 10.0),
+        ('2026-09-23', 10.0),
+        ('2026-09-22', 10.0),
+        ('2026-09-21', 10.0),
+    ])
 
     history = StockRealtimeService._load_history_closes(
         '000001',
@@ -125,9 +126,10 @@ def test_history_uses_realtime_snapshots_as_fallback():
     ]
 
 
-def test_history_prefers_stock_day_over_realtime_snapshot():
-    docs = [{'date': '2026-09-24', 'price': 9.0}]
-    frame = pd.DataFrame({'date': ['2026-09-24'], 'close': [10.0]})
+def test_history_prefers_stock_day_over_realtime_snapshot(patch_history) -> None:
+    realtime_rows, daily_rows = patch_history
+    realtime_rows.append(('2026-09-24', 9.0))
+    daily_rows.append({'date': '2026-09-24', 'close': 10.0})
 
     history = StockRealtimeService._load_history_closes(
         '000001',
