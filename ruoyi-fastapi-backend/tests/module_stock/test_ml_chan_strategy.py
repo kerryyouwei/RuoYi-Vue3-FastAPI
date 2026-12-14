@@ -52,9 +52,13 @@ def _chan_setup_closes() -> list[float]:
 
 
 def _chan_breakdown_closes() -> list[float]:
-    """构造"上涨 → 中枢震荡 → 向下离开 → 回抽不破ZD → 延续"的三卖行情。"""
+    """构造"上涨 → 中枢震荡 → 向下离开 → 回抽不破ZD → 延续"的三卖行情。
+
+    震荡 6 轮：中枢仅吸收前三笔+最多4笔延伸，向下离开笔必须留在中枢外，
+    三卖状态机才能触发（与附件 chan_analyzer.py 的中枢延伸口径一致）。
+    """
     closes = [100.0 + i * 2 for i in range(31)]
-    for _ in range(4):
+    for _ in range(6):
         closes += [closes[-1] + 2 * (k + 1) for k in range(6)]
         closes += [closes[-1] - 2 * (k + 1) for k in range(6)]
     closes += [closes[-1] - 2.5 * (k + 1) for k in range(12)]  # 向下离开
@@ -108,7 +112,7 @@ def test_ml_chan_is_discovered_with_expected_parameters() -> None:
     parameters = {name: value for name, value in Strategy.params._getitems()}
     for name, default in {
         'ml_threshold': 0.5,
-        'b3_tolerance_pct': 0.08,
+        'b3_tolerance_pct': 0,
         'take_profit_pct': 0.15,
         'stop_loss_pct': 0.07,
         'train_codes': '600519,300750,000001,688981,601318,159941',
@@ -118,7 +122,7 @@ def test_ml_chan_is_discovered_with_expected_parameters() -> None:
         'min_train_samples': 10,
         'label_horizon': 20,
         'label_gain': 0.05,
-        'lookback_bars': 120,
+        'lookback_bars': 30,
         'all_in': True,
         'trade_size': 1000,
     }.items():

@@ -7,15 +7,15 @@
 的位置（回抽笔端点确认后首次收盘突破确认阈值的那根 bar），只使用截至该 bar
 的数据，保证回测与实时使用时不引入未来数据。
 
-说明：需求附件 chan_analyzer.py 不可得，本模块按标准缠论定义实现核心结构：
+说明：结构识别与信号状态机与需求附件 chan_analyzer.py 保持一致：
 - K线合并：处理包含关系，方向继承前一根合并K线的趋势（向上取高高、向下取低低）。
 - 分型：合并后连续三根K线的顶分型/底分型。
 - 笔：相邻异类分型连线，顶底之间至少间隔 MIN_BI_SPAN 根合并K线（即一笔
   至少 5 根合并K线），同类分型连续出现时保留更极端的一个。
-- 中枢：连续三笔的重叠区间 ZG=min(笔高), ZD=max(笔低)，之后整体落在
-  [ZD, ZG] 内的笔延伸中枢。
-- 三买：向上离开中枢后，回抽笔低点不跌破 ZG（可通过 buy_tolerance 放宽为
-  不跌破 ZG×(1-容忍度)，即"类三买"）；三卖：向下离开中枢后，
+- 中枢：连续三笔重叠 ZG=min(笔高), ZD=max(笔低)，之后笔与 (ZD, ZG) 有
+  交集即延伸，最多延伸 4 笔。
+- 三买：中枢后向上笔端点突破 ZG，回踩笔低点不跌破 ZG（可通过 buy_tolerance
+  放宽为不跌破 ZG×(1-容忍度)，即"类三买"）；三卖：向下笔端点跌破 ZD 后，
   回抽笔高点不升破 ZD。
 """
 
@@ -158,65 +158,133 @@ def _confirm_index(frame: pd.DataFrame, bars: list[_MergedBar], pull: Bi, kind: 
     return None
 
 
+def _build_pivots(bis: list[Bi]) -> list[dict]:
+    """中枢识别（与附件 chan_analyzer.py 的 _identify_zhongshu 口径一致）。
+
+    连续3笔重叠: ZG=min(笔高点), ZD=max(笔低点), 要求 ZG > ZD;
+    之后每笔与 (ZD, ZG) 有交集即延伸（部分重叠即可），最多再延伸 4 笔，
+    防止长期震荡区间吞噬所有笔导致无法产生信号。
+    """
+    pivots: list[dict] = []
+    i = 0
+    while i <= len(bis) - 3:
+        group = bis[i : i + 3]
+        zg = min(b.high for b in group)
+        zd = max(b.low for b in group)
+        if zg > zd:
+            end = i + 3
+            extend_count = 0
+            while end < len(bis) and extend_count < 4:
+                nb = bis[end]
+                if nb.high > zd and nb.low < zg:
+                    end += 1
+                    extend_count += 1
+                else:
+                    break
+            pivots.append(
+                {
+                    "zg": zg,
+                    "zd": zd,
+                    "end_bi": end - 1,
+                    "bi_count": end - i,
+                    "pivot_raw_start": bis[i].start.raw_start,
+                    "pivot_raw_end": bis[end - 1].end.raw_end,
+                }
+            )
+            i = end
+        else:
+            i += 1
+    return pivots
+
+
 def find_signals(frame: pd.DataFrame, buy_tolerance: float = 0.0) -> list[ChanSignal]:
     """在日线 DataFrame 上检测已确认的三买/三卖信号。
 
-    buy_tolerance: 三买回抽容忍度。严格缠论要求回抽笔低点不跌破中枢上沿 ZG，
-    但该条件在真实行情中触发极少；设为 0.05 表示回抽低点只需站在 ZG 的 95%
-    之上（允许跌破 ZG 至多 5%），即"类三买"。三卖不做放宽。
+    中枢构建与信号状态机与附件 chan_analyzer.py 保持一致：
+    - 每个中枢独立对中枢之后的笔序列跑状态机：
+      三买：向上笔收盘端点突破 ZG 后，回踩笔低点不跌破 ZG（可通过
+      buy_tolerance 放宽为不跌破 ZG×(1-容忍度)，即"类三买"）；
+      三卖：向下笔端点跌破 ZD 后，反弹笔高点不升破 ZD。
+    - 回抽笔端点确认后，还需收盘价突破/跌破回抽端点所在合并K线的
+      高/低点才算信号确认（confirm_index），不引入未来数据。
+
+    buy_tolerance: 三买回抽容忍度。设为 0.05 表示回抽低点只需站在 ZG 的 95%
+    之上（允许跌破 ZG 至多 5%）。三卖不做放宽。
     """
     if frame is None or len(frame) < 20:
         return []
     bars = merge_klines(frame)
     bis = build_bis(find_fractals(bars))
     signals: list[ChanSignal] = []
-    i = 0
-    while i + 2 < len(bis):
-        trio = bis[i : i + 3]
-        zg = min(b.high for b in trio)
-        zd = max(b.low for b in trio)
-        if zd >= zg:
-            i += 1
-            continue
-        end = i + 2
-        # 整体落在 [zd, zg] 内的笔延伸中枢
-        while end + 1 < len(bis) and bis[end + 1].low >= zd and bis[end + 1].high <= zg:
-            end += 1
-        leave_idx = end + 1
-        pull_idx = end + 2
-        if pull_idx < len(bis):
-            leave, pull = bis[leave_idx], bis[pull_idx]
-            kind = None
-            if (
-                leave.direction == "up"
-                and pull.direction == "down"
-                and pull.low > zg * (1 - buy_tolerance)
-            ):
-                kind = BUY_SIGNAL
-            elif (
-                leave.direction == "down"
-                and pull.direction == "up"
-                and pull.high < zd
-            ):
-                kind = SELL_SIGNAL
-            if kind is not None:
-                t = _confirm_index(frame, bars, pull, kind)
-                if t is not None:
-                    signals.append(
-                        ChanSignal(
-                            kind=kind,
-                            confirm_index=t,
-                            confirm_date=frame.index[t],
-                            zg=zg,
-                            zd=zd,
-                            bi_count=end - i + 1,
-                            pivot_raw_start=bis[i].start.raw_start,
-                            pivot_raw_end=bis[end].end.raw_end,
-                            leave=leave,
-                            pullback=pull,
-                        )
-                    )
-            i = pull_idx
-            continue
-        i = end + 1
+    used_buy_dates: set[int] = set()
+    used_sell_dates: set[int] = set()
+
+    for pivot in _build_pivots(bis):
+        zg, zd = pivot["zg"], pivot["zd"]
+        post_bis = bis[pivot["end_bi"] + 1 :]
+
+        # 三买状态机（附件 _detect_third_buy 口径）
+        state = "WAIT_BREAKOUT"
+        leave: Bi | None = None
+        for bi in post_bis:
+            if state == "WAIT_BREAKOUT":
+                if bi.direction == "up" and bi.end.price > zg:
+                    state = "WAIT_PULLBACK"
+                    leave = bi
+            elif state == "WAIT_PULLBACK":
+                if bi.direction == "down":
+                    if (
+                        bi.end.price > zg * (1 - buy_tolerance)
+                        and bi.end.raw_end not in used_buy_dates
+                    ):
+                        t = _confirm_index(frame, bars, bi, BUY_SIGNAL)
+                        if t is not None:
+                            signals.append(
+                                ChanSignal(
+                                    kind=BUY_SIGNAL,
+                                    confirm_index=t,
+                                    confirm_date=frame.index[t],
+                                    zg=zg,
+                                    zd=zd,
+                                    bi_count=pivot["bi_count"],
+                                    pivot_raw_start=pivot["pivot_raw_start"],
+                                    pivot_raw_end=pivot["pivot_raw_end"],
+                                    leave=leave,
+                                    pullback=bi,
+                                )
+                            )
+                            used_buy_dates.add(bi.end.raw_end)
+                    break
+
+        # 三卖状态机（附件 _detect_third_sell 口径）
+        state = "WAIT_BREAKDOWN"
+        leave = None
+        for bi in post_bis:
+            if state == "WAIT_BREAKDOWN":
+                if bi.direction == "down" and bi.end.price < zd:
+                    state = "WAIT_BOUNCE"
+                    leave = bi
+            elif state == "WAIT_BOUNCE":
+                if bi.direction == "up":
+                    if bi.end.price < zd and bi.end.raw_end not in used_sell_dates:
+                        t = _confirm_index(frame, bars, bi, SELL_SIGNAL)
+                        if t is not None:
+                            signals.append(
+                                ChanSignal(
+                                    kind=SELL_SIGNAL,
+                                    confirm_index=t,
+                                    confirm_date=frame.index[t],
+                                    zg=zg,
+                                    zd=zd,
+                                    bi_count=pivot["bi_count"],
+                                    pivot_raw_start=pivot["pivot_raw_start"],
+                                    pivot_raw_end=pivot["pivot_raw_end"],
+                                    leave=leave,
+                                    pullback=bi,
+                                )
+                            )
+                            used_sell_dates.add(bi.end.raw_end)
+                    break
+
+    signals.sort(key=lambda s: s.confirm_index)
     return signals
