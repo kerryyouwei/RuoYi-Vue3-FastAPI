@@ -156,3 +156,4 @@ cython_debug/
 
 # 研究管线回测结果（可重建，不入库）
 ruoyi-fastapi-backend/youw_test/research/results/
+ruoyi-fastapi-backend/.env.dev

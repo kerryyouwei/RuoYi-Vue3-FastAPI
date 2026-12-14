@@ -228,6 +228,7 @@ npm install --registry=https://registry.npmmirror.com
 
 # 启动服务
 npm run dev 或 yarn dev
+npm run dev -- --port 8190  
 ```
 
 #### 移动端
