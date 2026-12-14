@@ -1,6 +1,9 @@
+from datetime import date
+
 import pytest
 from pydantic import ValidationError
 
+from module_stock.entity.do.stock_market_do import StockListCache
 from module_stock.entity.vo.stock_list_vo import (
     StockListImportResultModel,
     StockListQueryModel,
@@ -18,14 +21,15 @@ def test_stock_list_query_rejects_invalid_page_number() -> None:
 
 
 def test_stock_list_record_mapping_supports_common_aliases() -> None:
-    record = {
-        'code': '000001',
-        'code_name': '平安银行',
-        'sse': 'SZ',
-        'ipoDate': '1991-04-03',
-        'outDate': None,
-        'status': 1,
-    }
+    record = StockListCache(
+        code='sz.000001',
+        pure_code='000001',
+        name='平安银行',
+        sse='sz',
+        ipo_date=date(1991, 4, 3),
+        out_date=None,
+        status='1',
+    )
 
     model = StockListService._build_stock_list_model(record)
 
@@ -38,18 +42,24 @@ def test_stock_list_record_mapping_supports_common_aliases() -> None:
     assert model.status == '1'
 
 
-def test_stock_list_record_without_code_is_skipped() -> None:
-    assert StockListService._build_stock_list_model({'name': '测试'}) is None
+def test_stock_list_record_without_name_keeps_empty_name() -> None:
+    record = StockListCache(code='sz.000001', pure_code='000001', name=None, sse='sz', status='1')
+
+    model = StockListService._build_stock_list_model(record)
+
+    assert model is not None
+    assert model.name == ''
 
 
 def test_stock_list_query_matches_code_and_market() -> None:
-    model = StockListService._build_stock_list_model(
-        {'code': '000001', 'name': '平安银行', 'sse': 'sz', 'status': '1'}
-    )
+    record = StockListCache(code='sz.000001', pure_code='000001', name='平安银行', sse='sz', status='1')
     query = StockListQueryModel(code='000001', sse='sz')
 
+    model = StockListService._build_stock_list_model(record)
+
     assert model is not None
-    assert StockListService._matches_query(model, query)
+    assert query.code.lower() in model.code.lower()
+    assert query.sse.lower() == model.sse.lower()
 
 
 def test_stock_list_import_result_supports_camel_case_input() -> None:
@@ -64,4 +74,3 @@ def test_stock_list_import_result_supports_camel_case_input() -> None:
     assert result.inserted_count == INSERTED_COUNT
     assert result.updated_count == UPDATED_COUNT
     assert result.message == '导入完成'
-

@@ -21,7 +21,6 @@ from module_stock.dao.market_data_dao import MarketDataDao
 from module_stock.dao.stock_pool_dao import StockPoolDao
 from module_stock.dao.stock_strategy_dao import StockStrategyDao
 from module_stock.entity.do.stock_strategy_do import StockStrategyRun, StockStrategyValidation
-from module_stock.entity.vo.stock_day_vo import StockDayImportModel
 from module_stock.entity.vo.stock_strategy_vo import (
     StrategyDetailModel,
     StrategyHistoryQueryModel,
@@ -33,7 +32,6 @@ from module_stock.entity.vo.stock_strategy_vo import (
     StrategyValidationModel,
     StrategyValidationQueryModel,
 )
-from module_stock.service.stock_day_service import StockDayService
 from utils.log_util import logger
 
 _WEEKDAY_LIMIT = 5  # weekday() < 5 means Mon-Fri
@@ -341,20 +339,16 @@ class StockStrategyService:
     @classmethod
     def _ensure_stock_day_data(cls, code: str, start_date: str, end_date: str) -> None:
         """回测前检查MySQL日线完整性，缺失时自动从Baostock补齐（失败不阻断回测）。"""
-        data = cls._load_daily_data(code, start_date, end_date, index=False)
+        from module_stock.dao import stock_market_store
+
+        data = stock_market_store.load_kline_frame(code, start_date, end_date, index=False)
         if cls._is_stock_day_data_complete(data, start_date, end_date):
             return
         logger.bind(code=code, start=start_date, end=end_date).info('MySQL日线数据不完整，尝试从Baostock自动补齐')
         try:
             with cls._BAOSTOCK_IMPORT_LOCK:
-                result = StockDayService._import_stock_day_data(
-                    StockDayImportModel(
-                        code=code,
-                        start=date.fromisoformat(str(start_date)[:10]),
-                        end=date.fromisoformat(str(end_date)[:10]),
-                    )
-                )
-            logger.bind(code=code, fetched=result.fetched_count, inserted=result.inserted_count).info('Baostock日线数据补齐完成')
+                fetched = stock_market_store.backfill_from_baostock(code, start_date, end_date, index=False)
+            logger.bind(code=code, fetched=fetched).info('Baostock日线数据补齐完成')
         except Exception as exc:
             logger.bind(code=code).warning(f'Baostock补齐日线数据失败（回测将使用现有数据继续）：{exc}')
 
@@ -378,7 +372,7 @@ class StockStrategyService:
 
             from youw_test.strategies import load_strategy
         except ImportError as exc:
-            raise RuntimeError('缺少 Backtrader、QUANTAXIS 或其运行依赖') from exc
+            raise RuntimeError('缺少 Backtrader 或其运行依赖') from exc
 
         strategy_cls = load_strategy(strategy_name)
         strategy_params = strategy_params or {}
@@ -748,19 +742,11 @@ class StockStrategyService:
         return await StockStrategyDao.list_validations(db, query)
 
     @staticmethod
-    def _load_daily_data(code: str, start: str, end: str, index: bool = False) -> Any:
-        try:
-            import pandas as pd  # noqa: F401
-        except ImportError as exc:
-            raise RuntimeError('缺少 pandas，无法加载行情数据') from exc
+    def _load_daily_data(code: str, start: str, end: str, index: bool = False):
+        """从MySQL日线缓存加载股票/指数日线，返回datetime索引的OHLCV DataFrame。"""
+        from module_stock.dao import stock_market_store
 
-        try:
-            return MarketDataDao.fetch_daily_frame(code, start, end, index=index)
-        except Exception as exc:
-            logger.bind(code=code, start=start, end=end, index=index).warning(
-                f'读取MySQL日线数据失败：{exc}'
-            )
-            return None
+        return stock_market_store.load_kline_frame(code, start, end, index=index)
 
     @staticmethod
     def _load_tencent_etf_data(code: str, start: str, end: str):
@@ -777,7 +763,7 @@ class StockStrategyService:
         """兼容股票、指数和腾讯ETF前复权日线的统一入口。"""
         data = cls._load_daily_data(code, start, end, index=False)
         if data is not None:
-            # MySQL 中可能残留早前回测写入的旧区间；不能只要非空就直接返回，
+            # MySQL缓存中可能残留早前回测写入的旧区间；不能只要非空就直接返回，
             # 否则请求区间尾部新增交易日不会被兜底数据补齐。
             if cls._is_stock_day_data_complete(data, start, end):
                 return data
@@ -803,51 +789,38 @@ class StockStrategyService:
 
     @staticmethod
     def _merge_stock_day_data(primary: Any, fallback: Any):
-        """优先保留 MySQL 已有数据，并用兜底数据补齐缺失日期。"""
+        """优先保留MySQL已有数据，并用兜底数据补齐缺失日期。"""
         combined = primary.combine_first(fallback)
         combined = combined[["open", "high", "low", "close", "volume"]].sort_index()
         return combined.dropna(subset=["open", "high", "low", "close", "volume"])
 
     @classmethod
     def _persist_stock_day_data(cls, code: str, data: Any) -> None:
-        """将腾讯兜底日线写入 MySQL（失败不阻断回测）。"""
-        try:
-            import pandas as pd
-        except ImportError as exc:
-            logger.bind(code=code).warning(f'缺少 pandas，跳过回测日线回写：{exc}')
-            return
+        """将腾讯兜底日线写入MySQL缓存表（失败不阻断回测）。"""
+        import pandas as pd
+
+        from module_stock.dao import stock_market_store
 
         try:
             frame = pd.DataFrame(
                 {
-                    'code': code,
-                    'date': data.index.strftime('%Y-%m-%d'),
                     'open': pd.to_numeric(data['open'], errors='coerce'),
                     'high': pd.to_numeric(data['high'], errors='coerce'),
                     'low': pd.to_numeric(data['low'], errors='coerce'),
                     'close': pd.to_numeric(data['close'], errors='coerce'),
-                    'vol': pd.to_numeric(data['volume'], errors='coerce'),
-                }
+                    'volume': pd.to_numeric(data['volume'], errors='coerce'),
+                },
+                index=data.index,
             )
-            frame = frame.dropna(subset=['open', 'high', 'low', 'close', 'vol'])
+            frame = frame.dropna(subset=['open', 'high', 'low', 'close', 'volume'])
             if frame.empty:
                 return
-            frame['open'] = frame['open'].astype(float)
-            frame['high'] = frame['high'].astype(float)
-            frame['low'] = frame['low'].astype(float)
-            frame['close'] = frame['close'].astype(float)
-            frame['vol'] = frame['vol'].astype(float)
-            # 腾讯兜底接口没有成交额；用成交均价近似，保证日线查询页字段完整。
-            frame['amount'] = ((frame['open'] + frame['high'] + frame['low'] + frame['close']) / 4 * frame['vol']).round(2)
-            records = frame.to_dict(orient='records')
-            MarketDataDao.upsert_daily_kline(records, index=False)
-            if code in _INDEX_CODES:
-                MarketDataDao.upsert_daily_kline(records, index=True)
-            logger.bind(code=code, fetched=len(records), start=frame['date'].min(), end=frame['date'].max()).info(
-                '回测兜底日线已回写 MySQL'
+            written = stock_market_store.persist_kline_frame(code, frame, index=code in _INDEX_CODES)
+            logger.bind(code=code, fetched=written, start=str(frame.index.min()), end=str(frame.index.max())).info(
+                '回测兜底日线已回写MySQL缓存'
             )
         except Exception as exc:
-            logger.bind(code=code).warning(f'回测兜底日线回写 MySQL 失败（不阻断回测）：{exc}')
+            logger.bind(code=code).warning(f'回测兜底日线回写MySQL失败（不阻断回测）：{exc}')
 
     @staticmethod
     def _finite(value: Any) -> float | None:

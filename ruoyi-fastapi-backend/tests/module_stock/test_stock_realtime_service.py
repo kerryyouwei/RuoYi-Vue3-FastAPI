@@ -1,30 +1,36 @@
-from typing import Any
+import math
 
-import pytest
+import pandas as pd
 
 from module_stock.service.stock_realtime_service import StockRealtimeService
 
 
-@pytest.fixture()
-def patch_history(monkeypatch: pytest.MonkeyPatch) -> tuple[list[tuple[str, float]], list[dict[str, Any]]]:
-    """隔离MySQL数据访问，按 realtime/daily 两层返回历史收盘价。"""
-    realtime_rows: list[tuple[str, float]] = []
-    daily_rows: list[dict] = []
+def _snapshot_loader(docs):
+    """构造实时快照历史加载器：返回(日期, 价格)列表。"""
 
-    def fake_realtime(code: str, before_date: str, limit: int) -> list[tuple[str, float]]:
-        return [row for row in realtime_rows if row[0] < before_date][-limit:]
+    def _load(code, before_date, limit):
+        return [(doc['date'], doc['price']) for doc in docs if doc['date'] < before_date][-limit:]
 
-    def fake_daily(code: str, start: str, end: str) -> list[dict[str, Any]]:
-        return [row for row in daily_rows if start <= str(row['date'])[:10] <= end]
-
-    monkeypatch.setattr(
-        'module_stock.service.stock_realtime_service.MarketDataDao.realtime_history_closes', fake_realtime
-    )
-    monkeypatch.setattr('module_stock.service.stock_realtime_service.MarketDataDao.fetch_daily_kline', fake_daily)
-    return realtime_rows, daily_rows
+    return _load
 
 
-def test_extract_record_normalizes_vol_and_date() -> None:
+def _kline_loader(frame):
+    """构造日线历史加载器：返回(日期, 收盘价)列表。"""
+
+    def _load(code, start, end):
+        if frame is None:
+            return []
+        result = []
+        for _, row in frame.iterrows():
+            close = float(row['close'])
+            if math.isfinite(close):
+                result.append((str(row['date'])[:10], close))
+        return result
+
+    return _load
+
+
+def test_extract_record_normalizes_vol_and_date():
     row = {
         'code': '000001',
         'price': 10.5,
@@ -74,7 +80,9 @@ def test_analyze_signal_combines_daily_history_with_realtime_close(patch_history
     )
     record = {'code': '000001', 'date': '2026-09-25', 'price': 10.2}
 
-    signal = StockRealtimeService._analyze_signal(record, 5, 1.01)
+    signal = StockRealtimeService._analyze_signal(
+        record, 5, 1.01, snapshot_loader=_snapshot_loader([]), kline_loader=_kline_loader(frame)
+    )
 
     assert signal is not None
     assert signal['signal'] == '买入'
@@ -86,7 +94,11 @@ def test_analyze_signal_skips_without_enough_history(patch_history) -> None:
     daily_rows.append({'date': '2026-09-24', 'close': 10.0})
     record = {'code': '000001', 'date': '2026-09-25', 'price': 10.2}
 
-    assert StockRealtimeService._analyze_signal(record, 5, 1.01) is None
+    signal = StockRealtimeService._analyze_signal(
+        record, 5, 1.01, snapshot_loader=_snapshot_loader([]), kline_loader=_kline_loader(frame)
+    )
+
+    assert signal is None
 
 
 def test_history_uses_realtime_snapshots_as_fallback(patch_history) -> None:
@@ -98,7 +110,13 @@ def test_history_uses_realtime_snapshots_as_fallback(patch_history) -> None:
         ('2026-09-21', 10.0),
     ])
 
-    history = StockRealtimeService._load_history_closes('000001', before_date='2026-09-25', limit=4)
+    history = StockRealtimeService._load_history_closes(
+        '000001',
+        before_date='2026-09-25',
+        limit=4,
+        snapshot_loader=_snapshot_loader(docs),
+        kline_loader=_kline_loader(None),
+    )
 
     assert history == [
         ('2026-09-21', 10.0),
@@ -113,14 +131,27 @@ def test_history_prefers_stock_day_over_realtime_snapshot(patch_history) -> None
     realtime_rows.append(('2026-09-24', 9.0))
     daily_rows.append({'date': '2026-09-24', 'close': 10.0})
 
-    history = StockRealtimeService._load_history_closes('000001', before_date='2026-09-25', limit=4)
+    history = StockRealtimeService._load_history_closes(
+        '000001',
+        before_date='2026-09-25',
+        limit=4,
+        snapshot_loader=_snapshot_loader(docs),
+        kline_loader=_kline_loader(frame),
+    )
 
     assert history == [('2026-09-24', 10.0)]
 
 
-def test_history_ignores_invalid_prices(patch_history) -> None:
-    realtime_rows, daily_rows = patch_history
-    realtime_rows.append(('2026-09-24', None))
-    daily_rows.append({'date': '2026-09-23', 'close': float('nan')})
+def test_history_ignores_invalid_prices():
+    docs = [{'date': '2026-09-24', 'price': None}]
+    frame = pd.DataFrame({'date': ['2026-09-23'], 'close': [float('nan')]})
 
-    assert StockRealtimeService._load_history_closes('000001', before_date='2026-09-25', limit=4) == []
+    history = StockRealtimeService._load_history_closes(
+        '000001',
+        before_date='2026-09-25',
+        limit=4,
+        snapshot_loader=_snapshot_loader(docs),
+        kline_loader=_kline_loader(frame),
+    )
+
+    assert history == []
