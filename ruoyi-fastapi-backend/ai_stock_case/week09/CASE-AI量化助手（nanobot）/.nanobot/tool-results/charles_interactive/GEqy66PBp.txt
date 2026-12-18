@@ -1,0 +1,582 @@
+1| #!/usr/bin/env python3
+2| # -*- coding: utf-8 -*-
+3| """
+4| 研报生成器
+5| 
+6| 功能：将五步法分析结果组装为 Markdown 或 HTML 格式深度研报。
+7| 包含封面信息、目录、五步分析内容、风险提示和免责声明。
+8| HTML 格式自带样式，浏览器打开即可阅读。
+9| 
+10| 用法：
+11|     python report_generator.py --analysis_file <分析结果JSON> --output_dir <输出目录>
+12|     python report_generator.py --analysis_file output/贵州茅台_analysis.json --output_dir output/reports/ --format html
+13|     python report_generator.py --content "# 标题\n正文内容" --title "研报标题" --output_dir reports/ --format html
+14| """
+15| 
+16| import argparse
+17| import json
+18| import os
+19| import re
+20| import sys
+21| from datetime import datetime
+22| 
+23| 
+24| # 研报 Markdown 模板
+25| REPORT_TEMPLATE = """# {stock_name} - 深度分析报告
+26| 
+27| > **分析框架**: 国泰君安"五步法"  
+28| > **生成时间**: {analysis_date}  
+29| > **分析模型**: {model}  
+30| > **数据来源**: 公司财报 (来源页码: {source_pages})
+31| 
+32| ---
+33| 
+34| ## 目录
+35| 
+36| 1. [信息差分析](#1-信息差分析)
+37| 2. [逻辑差分析](#2-逻辑差分析)
+38| 3. [预期差分析](#3-预期差分析)
+39| 4. [催化剂识别](#4-催化剂识别)
+40| 5. [投资结论](#5-投资结论)
+41| 6. [风险提示](#6-风险提示)
+42| 7. [免责声明](#7-免责声明)
+43| 
+44| ---
+45| 
+46| {steps_content}
+47| 
+48| ---
+49| 
+50| ## 6. 风险提示
+51| 
+52| - 本报告基于公开财报数据和 AI 分析生成，分析结论可能存在偏差
+53| - 财报数据具有滞后性，不代表公司当前经营状况
+54| - 市场环境变化可能导致分析假设不再成立
+55| - 行业政策调整可能对公司经营产生重大影响
+56| - AI 模型的分析能力有限，无法完全替代专业分析师的判断
+57| 
+58| ---
+59| 
+60| ## 7. 免责声明
+61| 
+62| 本报告由 AI 投研助手 Charles 自动生成，仅供学习和研究参考，**不构成任何投资建议**。
+63| 
+64| - 报告内容基于公开信息和 AI 分析，不保证信息的准确性和完整性
+65| - 投资者据此操作，风险自担
+66| - 报告作者不对任何投资损失承担责任
+67| - 在做出投资决策前，建议咨询专业投资顾问
+68| 
+69| ---
+70| 
+71| *报告生成于 {generation_time}*
+72| """
+73| 
+74| # 每个步骤的章节模板
+75| STEP_SECTION_TEMPLATE = """## {step_num}. {step_title}
+76| 
+77| > 数据来源页码: {source_pages}
+78| 
+79| {analysis}
+80| 
+81| """
+82| 
+83| # 步骤名称到章节标题的映射
+84| STEP_TITLES = {
+85|     "信息差": "信息差分析",
+86|     "逻辑差": "逻辑差分析",
+87|     "预期差": "预期差分析",
+88|     "催化剂": "催化剂识别",
+89|     "结论": "投资结论",
+90| }
+91| 
+92| 
+93| def load_analysis(analysis_file: str) -> dict:
+94|     """加载五步法分析结果"""
+95|     with open(analysis_file, "r", encoding="utf-8") as f:
+96|         return json.load(f)
+97| 
+98| 
+99| def generate_report(analysis: dict) -> str:
+100|     """
+101|     将分析结果组装为 Markdown 研报。
+102| 
+103|     Args:
+104|         analysis: 五步法分析结果（来自 five_step_analysis.py 的输出）
+105| 
+106|     Returns:
+107|         完整的 Markdown 格式研报
+108|     """
+109|     stock_name = analysis["stock_name"]
+110|     analysis_date = analysis["analysis_date"]
+111|     model = analysis["model"]
+112|     all_pages = analysis.get("all_source_pages", [])
+113| 
+114|     # 生成各步骤章节
+115|     steps_content = ""
+116|     for step_data in analysis["steps"]:
+117|         step_num = step_data["step"]
+118|         step_name = step_data["name"]
+119|         step_title = STEP_TITLES.get(step_name, step_name)
+120|         step_analysis = step_data["analysis"]
+121|         step_pages = step_data.get("source_pages", [])
+122| 
+123|         section = STEP_SECTION_TEMPLATE.format(
+124|             step_num=step_num,
+125|             step_title=step_title,
+126|             source_pages=", ".join(str(p) for p in step_pages) if step_pages else "未标注",
+127|             analysis=step_analysis,
+128|         )
+129|         steps_content += section
+130| 
+131|     # 组装完整报告
+132|     report = REPORT_TEMPLATE.format(
+133|         stock_name=stock_name,
+134|         analysis_date=analysis_date,
+135|         model=model,
+136|         source_pages=", ".join(str(p) for p in all_pages) if all_pages else "未标注",
+137|         steps_content=steps_content,
+138|         generation_time=datetime.now().strftime("%Y-%m-%d %H:%M:%S"),
+139|     )
+140| 
+141|     return report
+142| 
+143| 
+144| def save_report(report: str, stock_name: str, output_dir: str) -> str:
+145|     """
+146|     保存研报到 Markdown 文件。
+147| 
+148|     Returns:
+149|         报告文件路径
+150|     """
+151|     os.makedirs(output_dir, exist_ok=True)
+152| 
+153|     date_str = datetime.now().strftime("%Y%m%d")
+154|     filename = f"{stock_name}_深度研报_{date_str}.md"
+155|     filepath = os.path.join(output_dir, filename)
+156| 
+157|     with open(filepath, "w", encoding="utf-8") as f:
+158|         f.write(report)
+159| 
+160|     return filepath
+161| 
+162| 
+163| # ============================================================
+164| # HTML 格式支持
+165| # ============================================================
+166| 
+167| HTML_TEMPLATE = """<!DOCTYPE html>
+168| <html lang="zh-CN">
+169| <head>
+170|     <meta charset="UTF-8">
+171|     <meta name="viewport" content="width=device-width, initial-scale=1.0">
+172|     <title>{title}</title>
+173|     <style>
+174|         :root {{
+175|             --primary: #1a56db;
+176|             --primary-light: #e8effc;
+177|             --text: #1f2937;
+178|             --text-secondary: #6b7280;
+179|             --border: #e5e7eb;
+180|             --bg: #ffffff;
+181|             --bg-alt: #f9fafb;
+182|             --success: #059669;
+183|             --warning: #d97706;
+184|             --danger: #dc2626;
+185|         }}
+186|         * {{ margin: 0; padding: 0; box-sizing: border-box; }}
+187|         body {{
+188|             font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", "PingFang SC",
+189|                          "Hiragino Sans GB", "Microsoft YaHei", sans-serif;
+190|             color: var(--text);
+191|             background: var(--bg-alt);
+192|             line-height: 1.8;
+193|         }}
+194|         .container {{
+195|             max-width: 900px;
+196|             margin: 40px auto;
+197|             background: var(--bg);
+198|             border-radius: 12px;
+199|             box-shadow: 0 1px 3px rgba(0,0,0,0.1);
+200|             padding: 60px 80px;
+201|         }}
+202|         h1 {{
+203|             font-size: 28px;
+204|             color: var(--primary);
+205|             border-bottom: 3px solid var(--primary);
+206|             padding-bottom: 16px;
+207|             margin-bottom: 24px;
+208|         }}
+209|         h2 {{
+210|             font-size: 22px;
+211|             color: var(--text);
+212|             margin-top: 40px;
+213|             margin-bottom: 16px;
+214|             padding-left: 12px;
+215|             border-left: 4px solid var(--primary);
+216|         }}
+217|         h3 {{
+218|             font-size: 18px;
+219|             color: var(--text);
+220|             margin-top: 28px;
+221|             margin-bottom: 12px;
+222|         }}
+223|         p {{ margin-bottom: 12px; }}
+224|         blockquote {{
+225|             background: var(--primary-light);
+226|             border-left: 4px solid var(--primary);
+227|             padding: 12px 20px;
+228|             margin: 16px 0;
+229|             border-radius: 0 8px 8px 0;
+230|             color: var(--text-secondary);
+231|         }}
+232|         ul, ol {{
+233|             margin: 12px 0;
+234|             padding-left: 28px;
+235|         }}
+236|         li {{ margin-bottom: 6px; }}
+237|         table {{
+238|             width: 100%;
+239|             border-collapse: collapse;
+240|             margin: 16px 0;
+241|             font-size: 14px;
+242|         }}
+243|         th {{
+244|             background: var(--primary);
+245|             color: white;
+246|             padding: 10px 16px;
+247|             text-align: left;
+248|         }}
+249|         td {{
+250|             padding: 10px 16px;
+251|             border-bottom: 1px solid var(--border);
+252|         }}
+253|         tr:nth-child(even) td {{ background: var(--bg-alt); }}
+254|         tr:hover td {{ background: var(--primary-light); }}
+255|         code {{
+256|             background: #f3f4f6;
+257|             padding: 2px 6px;
+258|             border-radius: 4px;
+259|             font-size: 14px;
+260|             color: #e11d48;
+261|         }}
+262|         pre {{
+263|             background: #1e293b;
+264|             color: #e2e8f0;
+265|             padding: 20px;
+266|             border-radius: 8px;
+267|             overflow-x: auto;
+268|             margin: 16px 0;
+269|             font-size: 14px;
+270|             line-height: 1.6;
+271|         }}
+272|         pre code {{
+273|             background: none;
+274|             color: inherit;
+275|             padding: 0;
+276|         }}
+277|         hr {{
+278|             border: none;
+279|             height: 1px;
+280|             background: var(--border);
+281|             margin: 32px 0;
+282|         }}
+283|         strong {{ color: var(--text); }}
+284|         .meta {{
+285|             color: var(--text-secondary);
+286|             font-size: 14px;
+287|             margin-bottom: 32px;
+288|         }}
+289|         .risk-box {{
+290|             background: #fef2f2;
+291|             border: 1px solid #fecaca;
+292|             border-radius: 8px;
+293|             padding: 20px;
+294|             margin: 16px 0;
+295|         }}
+296|         .disclaimer {{
+297|             background: var(--bg-alt);
+298|             border-radius: 8px;
+299|             padding: 20px;
+300|             margin: 16px 0;
+301|             font-size: 14px;
+302|             color: var(--text-secondary);
+303|         }}
+304|         .footer {{
+305|             text-align: center;
+306|             color: var(--text-secondary);
+307|             font-size: 13px;
+308|             margin-top: 40px;
+309|             padding-top: 20px;
+310|             border-top: 1px solid var(--border);
+311|         }}
+312|         @media (max-width: 768px) {{
+313|             .container {{ padding: 30px 24px; margin: 16px; }}
+314|             h1 {{ font-size: 22px; }}
+315|         }}
+316|     </style>
+317| </head>
+318| <body>
+319| <div class="container">
+320| {body}
+321| <div class="footer">
+322|     AI 投研助手 Charles 生成 | {generation_time}
+323| </div>
+324| </div>
+325| </body>
+326| </html>"""
+327| 
+328| 
+329| def markdown_to_html(md_text):
+330|     """
+331|     简易 Markdown -> HTML 转换，覆盖研报中常用的语法。
+332|     不依赖第三方库（markdown/mistune 等），保持技能自包含。
+333|     """
+334|     lines = md_text.split('\n')
+335|     html_lines = []
+336|     in_list = False
+337|     in_ol = False
+338|     in_code_block = False
+339|     in_table = False
+340|     in_blockquote = False
+341| 
+342|     i = 0
+343|     while i < len(lines):
+344|         line = lines[i]
+345| 
+346|         # 代码块
+347|         if line.strip().startswith('```'):
+348|             if in_code_block:
+349|                 html_lines.append('</code></pre>')
+350|                 in_code_block = False
+351|             else:
+352|                 in_code_block = True
+353|                 html_lines.append('<pre><code>')
+354|             i += 1
+355|             continue
+356| 
+357|         if in_code_block:
+358|             html_lines.append(_escape_html(line))
+359|             i += 1
+360|             continue
+361| 
+362|         # 结束之前的列表
+363|         if in_list and not line.strip().startswith('- '):
+364|             html_lines.append('</ul>')
+365|             in_list = False
+366|         if in_ol and not re.match(r'^\d+\.\s', line.strip()):
+367|             html_lines.append('</ol>')
+368|             in_ol = False
+369|         if in_blockquote and not line.strip().startswith('>'):
+370|             html_lines.append('</blockquote>')
+371|             in_blockquote = False
+372| 
+373|         stripped = line.strip()
+374| 
+375|         # 空行
+376|         if not stripped:
+377|             i += 1
+378|             continue
+379| 
+380|         # 水平线
+381|         if stripped in ('---', '***', '___'):
+382|             html_lines.append('<hr>')
+383|             i += 1
+384|             continue
+385| 
+386|         # 表格
+387|         if '|' in stripped and stripped.startswith('|'):
+388|             if not in_table:
+389|                 in_table = True
+390|                 html_lines.append('<table>')
+391|                 cells = [c.strip() for c in stripped.split('|')[1:-1]]
+392|                 html_lines.append('<tr>' + ''.join(f'<th>{_inline(c)}</th>' for c in cells) + '</tr>')
+393|                 # 跳过分隔行
+394|                 if i + 1 < len(lines) and re.match(r'^\|[\s\-:|]+\|$', lines[i + 1].strip()):
+395|                     i += 1
+396|             else:
+397|                 cells = [c.strip() for c in stripped.split('|')[1:-1]]
+398|                 html_lines.append('<tr>' + ''.join(f'<td>{_inline(c)}</td>' for c in cells) + '</tr>')
+399| 
+400|             if i + 1 >= len(lines) or '|' not in lines[i + 1]:
+401|                 html_lines.append('</table>')
+402|                 in_table = False
+403|             i += 1
+404|             continue
+405| 
+406|         # 标题
+407|         m = re.match(r'^(#{1,6})\s+(.+)$', stripped)
+408|         if m:
+409|             level = len(m.group(1))
+410|             text = _inline(m.group(2))
+411|             html_lines.append(f'<h{level}>{text}</h{level}>')
+412|             i += 1
+413|             continue
+414| 
+415|         # 引用
+416|         if stripped.startswith('>'):
+417|             if not in_blockquote:
+418|                 in_blockquote = True
+419|                 html_lines.append('<blockquote>')
+420|             content = stripped.lstrip('>').strip()
+421|             html_lines.append(f'<p>{_inline(content)}</p>')
+422|             i += 1
+423|             continue
+424| 
+425|         # 无序列表
+426|         if stripped.startswith('- '):
+427|             if not in_list:
+428|                 in_list = True
+429|                 html_lines.append('<ul>')
+430|             html_lines.append(f'<li>{_inline(stripped[2:])}</li>')
+431|             i += 1
+432|             continue
+433| 
+434|         # 有序列表
+435|         m_ol = re.match(r'^(\d+)\.\s+(.+)$', stripped)
+436|         if m_ol:
+437|             if not in_ol:
+438|                 in_ol = True
+439|                 html_lines.append('<ol>')
+440|             html_lines.append(f'<li>{_inline(m_ol.group(2))}</li>')
+441|             i += 1
+442|             continue
+443| 
+444|         # 普通段落
+445|         html_lines.append(f'<p>{_inline(stripped)}</p>')
+446|         i += 1
+447| 
+448|     # 关闭未关闭的标签
+449|     if in_list:
+450|         html_lines.append('</ul>')
+451|     if in_ol:
+452|         html_lines.append('</ol>')
+453|     if in_blockquote:
+454|         html_lines.append('</blockquote>')
+455|     if in_table:
+456|         html_lines.append('</table>')
+457|     if in_code_block:
+458|         html_lines.append('</code></pre>')
+459| 
+460|     return '\n'.join(html_lines)
+461| 
+462| 
+463| def _escape_html(text):
+464|     """转义 HTML 特殊字符"""
+465|     return text.replace('&', '&amp;').replace('<', '&lt;').replace('>', '&gt;')
+466| 
+467| 
+468| def _inline(text):
+469|     """处理行内 Markdown 语法: 粗体、斜体、行内代码、链接"""
+470|     text = re.sub(r'\*\*(.+?)\*\*', r'<strong>\1</strong>', text)
+471|     text = re.sub(r'\*(.+?)\*', r'<em>\1</em>', text)
+472|     text = re.sub(r'`(.+?)`', r'<code>\1</code>', text)
+473|     text = re.sub(r'\[([^\]]+)\]\(([^)]+)\)', r'<a href="\2">\1</a>', text)
+474|     return text
+475| 
+476| 
+477| def save_report_html(md_content, title, output_dir, filename=None):
+478|     """
+479|     将 Markdown 内容转换为 HTML 并保存。
+480| 
+481|     Args:
+482|         md_content: Markdown 格式的研报内容
+483|         title: 报告标题
+484|         output_dir: 输出目录
+485|         filename: 可选文件名（不含扩展名）
+486| 
+487|     Returns:
+488|         HTML 文件路径
+489|     """
+490|     os.makedirs(output_dir, exist_ok=True)
+491| 
+492|     body_html = markdown_to_html(md_content)
+493|     generation_time = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+494|     full_html = HTML_TEMPLATE.format(
+495|         title=title,
+496|         body=body_html,
+497|         generation_time=generation_time,
+498|     )
+499| 
+500|     if not filename:
+501|         date_str = datetime.now().strftime("%Y%m%d_%H%M%S")
+502|         safe_title = re.sub(r'[\\/:*?"<>|]', '_', title)
+503|         filename = f"{safe_title}_{date_str}"
+504| 
+505|     filepath = os.path.join(output_dir, f"{filename}.html")
+506|     with open(filepath, "w", encoding="utf-8") as f:
+507|         f.write(full_html)
+508| 
+509|     return filepath
+510| 
+511| 
+512| def main():
+513|     parser = argparse.ArgumentParser(description="研报生成器")
+514|     parser.add_argument("--analysis_file", default="", help="五步法分析结果 JSON 文件")
+515|     parser.add_argument("--content", default="", help="直接传入 Markdown 文本内容")
+516|     parser.add_argument("--title", default="", help="报告标题（--content 模式使用）")
+517|     parser.add_argument("--output_dir", default="./reports", help="研报输出目录")
+518|     parser.add_argument("--format", default="html", choices=["html", "md"],
+519|                         help="输出格式: html（默认）或 md")
+520|     args = parser.parse_args()
+521| 
+522|     # 模式1: 直接传入 Markdown 内容（Agent 输出的研报文本）
+523|     if args.content:
+524|         title = args.title or "AI 研报"
+525|         md_content = args.content
+526| 
+527|         if args.format == "html":
+528|             filepath = save_report_html(md_content, title, args.output_dir)
+529|         else:
+530|             os.makedirs(args.output_dir, exist_ok=True)
+531|             date_str = datetime.now().strftime("%Y%m%d_%H%M%S")
+532|             safe_title = re.sub(r'[\\/:*?"<>|]', '_', title)
+533|             filepath = os.path.join(args.output_dir, f"{safe_title}_{date_str}.md")
+534|             with open(filepath, "w", encoding="utf-8") as f:
+535|                 f.write(md_content)
+536| 
+537|         result = {
+538|             "status": "success",
+539|             "title": title,
+540|             "format": args.format,
+541|             "report_file": filepath,
+542|             "report_length": len(md_content),
+543|         }
+544|         print(json.dumps(result, ensure_ascii=False, indent=2))
+545|         return
+546| 
+547|     # 模式2: 从分析结果 JSON 生成（传统五步法流程）
+548|     if not args.analysis_file:
+549|         print(json.dumps({"error": "需要 --analysis_file 或 --content 参数"},
+550|                           ensure_ascii=False))
+551|         sys.exit(1)
+552| 
+553|     if not os.path.exists(args.analysis_file):
+554|         print(f"[错误] 分析文件不存在: {args.analysis_file}")
+555|         sys.exit(1)
+556| 
+557|     analysis = load_analysis(args.analysis_file)
+558|     stock_name = analysis["stock_name"]
+559| 
+560|     report = generate_report(analysis)
+561| 
+562|     if args.format == "html":
+563|         filepath = save_report_html(report, f"{stock_name} - 深度分析报告",
+564|                                     args.output_dir, f"{stock_name}_深度研报")
+565|     else:
+566|         filepath = save_report(report, stock_name, args.output_dir)
+567| 
+568|     result = {
+569|         "status": "success",
+570|         "stock_name": stock_name,
+571|         "format": args.format,
+572|         "report_file": filepath,
+573|         "report_length": len(report),
+574|         "steps_included": len(analysis["steps"]),
+575|     }
+576|     print(json.dumps(result, ensure_ascii=False, indent=2))
+577| 
+578| 
+579| if __name__ == "__main__":
+580|     main()
+
+(End of file — 580 lines total)

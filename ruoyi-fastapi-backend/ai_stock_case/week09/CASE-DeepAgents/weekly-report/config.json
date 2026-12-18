@@ -1,0 +1,23 @@
+{
+  "agents": {
+    "defaults": {
+      "workspace": ".",
+      "model": "qwen-plus",
+      "max_tokens": 8192,
+      "context_window_tokens": 65536,
+      "temperature": 0.4,
+      "max_tool_iterations": 15,
+      "timezone": "Asia/Shanghai"
+    }
+  },
+  "providers": {
+    "dashscope": { "api_key": "" }
+  },
+  "tools": {
+    "web": {
+      "enable": false,
+      "search": { "provider": "tavily", "api_key": "" }
+    },
+    "exec": { "enable": false }
+  }
+}

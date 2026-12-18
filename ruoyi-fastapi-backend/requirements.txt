@@ -29,3 +29,17 @@ user-agents==2.2.0
 .
 pymongo>=4.6
 requests>=2.31
+
+# ---- 智能研报生成（DeepAgents 投研 Agent，见 ai_stock_case/week08/CASE-智能研报生成）----
+deepagents>=0.4.10
+langchain>=0.3.0
+langchain-community>=0.3.0
+langgraph>=0.2.0
+langgraph-checkpoint>=2.0.0
+langchain-text-splitters>=0.3.0
+dashscope>=1.14.1
+openai>=1.0.0
+PyPDF2>=3.0.0
+faiss-cpu>=1.7.4
+rank-bm25>=0.2.2
+jieba>=0.42.1

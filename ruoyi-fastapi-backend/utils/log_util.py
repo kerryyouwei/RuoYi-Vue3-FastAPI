@@ -605,7 +605,12 @@ class LoggerInitializer:
 
         :return: 已配置的 Loguru Logger 实例
         """
-        configured_logger = _logger.patch(self._patch_record)
+        # 必须使用 core 级 configure(patcher=...) 而非 logger.patch()：
+        # patch() 只对派生 logger 对象生效，第三方库直接 import 的全局 loguru logger
+        # （如 nanobot、litellm、httpx）打日志时不会经过 _patch_record，
+        # 导致 plain 格式引用 extra[formatted_time] 缺字段而触发 Logging error。
+        _logger.configure(patcher=self._patch_record)
+        configured_logger = _logger
         InterceptHandler.target_logger = configured_logger
         configured_logger.remove()
         info_log_path = os.path.join(self._log_base_dir, '{time:YYYY}', '{time:MM}', '{time:DD}', 'info.log')
